@@ -1,8 +1,34 @@
 # LLM Study 📚
 
-> 大语言模型（LLM）学习笔记与实践项目
+> 从零基础到专家级的 LLM 学习、源码阅读、工程实践与研究实验室。
 
-本仓库记录 LLM 相关技术的学习过程，包含源码阅读、原理分析和动手实践。
+本仓库覆盖从数据、Tokenizer、模型架构、预训练、后训练，到推理引擎、分布式系统、量化和端侧部署的完整知识体系。追求可理解、可定位、可验证、可复现、可迭代，而不是仅仅运行代码。
+
+## 全局学习与研发规范
+
+- [AGENTS.md](./AGENTS.md)：所有 Agent 和新增/修改代码遵循的全局学习、注释、张量契约、测试与实验规范。
+- [文档与代码注释规范](./docs/standards/documentation-and-comments.md)：四级注释模板、架构与时序、Attention 张量计算示例、实验记录和验收清单。
+
+## 研究报告
+
+| 文档 | 内容 |
+|---|---|
+| [从零训练 LLM：开源项目与学习路线](./docs/research/llm-training-projects.md) | MiniMind、nanochat、SmolLM、CS336、Olmicro、训练框架、数据集及逐级复现路线 |
+| [国内外免费 GPU 算力资源](./docs/research/free-gpu-resources.md) | 免费 Notebook、开发者云、算力券与科研扶持；时效和计费限制 |
+
+## 全局学习地图
+
+以下为学习方向，不代表各模块均已实现。
+
+| 阶段 | 核心学习内容 | 状态 |
+|---|---|---|
+| 01 数据与 Tokenizer | 数据质量、配比、去重、分词、数据加载 | 规划 |
+| 02 模型架构 | Transformer、Dense/MoE/Hybrid、Attention、数学与张量 | 规划 |
+| 03 预训练 | 随机初始化、loss、梯度、优化器、训练配方 | 规划 |
+| 04 后训练 | SFT、偏好对齐、RL、工具调用 | 规划 |
+| 05 评测与实验 | benchmark、消融、数据反馈、实验复现 | 规划 |
+| 06 推理引擎 | Prefill/Decode、KV Cache、调度、GPU kernel | 已有 nano-vllm 教程 |
+| 07 分布式与部署 | 多卡并行、低精度、量化、端侧部署 | 规划 |
 
 ## 📂 学习模块
 
