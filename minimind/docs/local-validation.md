@@ -29,14 +29,15 @@ python -m pip install -r requirements-smoke.txt
 
 ```bash
 python tools/verify_annotations.py
-python -m examples.tensor_basics
 python -m examples.course_labs --all
+# 单独验证第01章（所有章节使用同一入口）
+python -m examples.course_labs --chapter 1
 python -m unittest discover -s tests -v
 ```
 
 - verify_annotations.py：全部22个 Python 文件的去注释文本和 AST 必须一致。
-- 第01章：已在此前 CPU 实测5项测试通过；本次仍要重跑。
-- 第02–24章：各章输出 JSON，断言失败立即停止。按 `--chapter 20` 等单独定位。
+- 第01–24章统一入口：各章输出 JSON，断言失败立即停止。按 `--chapter 1`、`--chapter 20` 等单独定位。
+- 第01章合并前 CPU 实测5项回归通过；原有5项断言测试已迁入统一测试文件，合并后的运行结果待本地重验。
 - tests：课程所有子测试、原有 tensor tests、命令生成/fixture schema 测试。课程实验不下载任何数据。
 
 ## 2. 真实模型 smoke

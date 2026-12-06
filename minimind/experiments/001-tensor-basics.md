@@ -1,6 +1,8 @@
 # 实验001：张量、交叉熵与一次参数更新
 
-状态：completed（独立教学示例，非原始 MiniMind 训练）。
+状态：completed（合并前的独立教学示例历史实测，非原始 MiniMind 训练）。
+
+> 归档说明：历史结果对应 [初始实现 commit fcad08e](https://github.com/GM-HZ/llm_study/tree/fcad08eaf604965c95ec8c05f838ddba168c0c40/minimind)。下方原始命令、源码 blob SHA 和日志均保留，不代表本轮合并已通过测试。当前版本的第01章已迁入 [course_labs.py](../examples/course_labs.py)，测试迁入 [test_course_labs.py](../tests/test_course_labs.py)。请使用 `python -m examples.course_labs --chapter 1` 和 `python -m unittest discover -s tests -v` 重验。
 
 ## 研究问题
 
@@ -39,4 +41,4 @@ OK
 
 ## 结论与限制
 
-五项测试通过。观察到固定样本 loss 在一次更新后降低，符合手算初始 CE=ln(4)。这是局部算法正确性的证据，不证明泛化性能、完整模型训练、GPU 加速或上游兼容性。当前环境缺少 Transformers/datasets，因此尚未执行上游 MiniMind forward/backward、trainer 或 CUDA/ROCm 测试。下一个实验使用真实小配置 Transformer，验证因果 mask、梯度和 KV cache 一致性。
+五项测试通过。观察到固定样本 loss 在一次更新后降低，符合手算初始 CE=ln(4)。这是局部算法正确性的证据，不证明泛化性能、完整模型训练、GPU 加速或上游兼容性。当前环境缺少 Transformers/datasets，因此尚未执行上游 MiniMind forward/backward、trainer 或 CUDA/ROCm 测试。后续完整验收入口见 [实验002](002-local-validation.md)。

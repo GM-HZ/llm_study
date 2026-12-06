@@ -6,9 +6,9 @@
 
 - 固定上游版本与许可；[UPSTREAM.md](UPSTREAM.md) 记录原版 31 个文本文件。
 - [study/](study/) 为全部22个 Python 文件（含2个空包初始化文件）的教学注释镜像，20个非空文件新增关键注释；原版仍在 [upstream/](upstream/)。
-- 24章课程全部编写完成；第01章使用原有实验，第02–24章有独立可执行实验和不变量断言。
+- 24章课程全部使用统一的 examples/course_labs.py 入口（lab01–lab24），包含逐章可执行实验和不变量断言。第01章基础算子供后续章节复用。
 - 真实 MiniMind 小模型 smoke test；预训练、SFT、LoRA、DPO、PPO、GRPO、CISPO、Agent、蒸馏、评测与导出的隔离工作目录运行器。
-- 本次新增代码、真实 trainer、CUDA/ROCm/DDP 运行尚待本地验证，**不宣称已全部测试通过**。第01章的此前实测仍见 [实验001](experiments/001-tensor-basics.md)。本次对照注释进行了逐文件去除注释文本一致性检查；AST 与实际执行由本地验证入口检查。
+- 本次新增代码、真实 trainer、CUDA/ROCm/DDP 运行尚待本地验证，**不宣称已全部测试通过**。第01章合并前的历史实测仍见 [实验001](experiments/001-tensor-basics.md)。本次对照注释进行了逐文件去除注释文本一致性检查；AST 与实际执行由本地验证入口检查。
 
 ## 从这里开始
 
@@ -17,8 +17,9 @@
 ```bash
 # 从 llm_study/minimind/ 运行，建议 Python 3.11，先按本机硬件安装 PyTorch
 python tools/verify_annotations.py
-python -m examples.tensor_basics
 python -m examples.course_labs --all
+# 也可单独执行任意章节（1–24）
+python -m examples.course_labs --chapter 1
 python -m unittest discover -s tests -v
 
 # 安装真实 MiniMind smoke 的依赖后

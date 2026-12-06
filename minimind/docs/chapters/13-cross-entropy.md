@@ -19,7 +19,7 @@
 ```python
 logits = torch.zeros(1,4,4,requires_grad=True)
 labels = torch.tensor([[0,1,-100,2]])
-from examples.tensor_basics import next_token_loss
+from examples.course_labs import next_token_loss
 loss = next_token_loss(logits,labels); loss.backward()
 ```
 

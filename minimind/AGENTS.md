@@ -19,8 +19,9 @@
 
 ```bash
 python tools/verify_annotations.py
-python -m examples.tensor_basics
 python -m examples.course_labs --all
+# 单章（第01–24章统一入口）
+python -m examples.course_labs --chapter 1
 python -m unittest discover -s tests -v
 # 真实模型依赖安装后：
 python -m examples.minimind_smoke --source study --device cpu

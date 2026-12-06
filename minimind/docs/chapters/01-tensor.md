@@ -2,7 +2,7 @@
 
 本章目标：初学者能够读懂 MiniMind 中的张量维度转换、Attention 点积、next-token loss 和一次参数更新。高级目标：区分数学计算与内存布局变化，并能独立验证 shape 和梯度。
 
-前置知识：Python 基本语法即可。建议在终端运行 [教学代码](../../examples/tensor_basics.py) 并逐步打印中间量。真实源码参考 [Attention.forward / MiniMindForCausalLM.forward](../../upstream/model/model_minimind.py)。
+前置知识：Python 基本语法即可。建议在终端运行 [统一课程实验](../../examples/course_labs.py) 的 `lab01`、`split_heads`、`attention_scores`、`next_token_loss` 和 `train_one_step` 并逐步打印中间量。真实源码参考 [Attention.forward / MiniMindForCausalLM.forward](../../upstream/model/model_minimind.py)。
 
 ## 1. 从一个数字到模型
 
@@ -75,11 +75,11 @@ sequenceDiagram
 在 minimind/ 运行：
 
 ```bash
-python -m examples.tensor_basics
+python -m examples.course_labs --chapter 1
 python -m unittest discover -s tests -v
 ```
 
-[实际实验记录](../../experiments/001-tensor-basics.md) 包含环境与数值。五项测试分别验证 head 元素位置、点积手算、交叉熵及被遮蔽梯度、全忽略输入的显式拒绝、SGD 后 loss 降低。
+[合并前的实际实验记录](../../experiments/001-tensor-basics.md) 保留环境、历史命令与数值。原有五项测试已迁入 [统一课程测试](../../tests/test_course_labs.py)，合并后待本地重跑；分别验证 head 元素位置、点积手算、交叉熵及被遮蔽梯度、全忽略输入的显式拒绝、SGD 后 loss 降低。
 
 ## 7. 专家进阶问题
 
@@ -89,4 +89,4 @@ python -m unittest discover -s tests -v
 - 显式 attention scores 消耗 O(B·H·Tq·Tk) 空间；为什么序列长度翻倍会使同长 attention 的 scores 大小变为四倍？
 - 自己打印梯度，验证 mask、shape 与数学公式；进一步改变 B/T/H/Dh，不要仅检查程序能运行。
 
-下一章计划：计算图、链式法则和 Autograd。先独立解释本章中的每一步形状变化和梯度。
+下一章：[计算图、链式法则和 Autograd](02-autograd.md)。先独立解释本章中的每一步形状变化和梯度。

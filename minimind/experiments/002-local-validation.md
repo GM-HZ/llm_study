@@ -19,8 +19,7 @@
 | 项目 | 命令（从 minimind/） | 结果 |
 |---|---|---|
 | 注释语义 | python tools/verify_annotations.py | 未运行 |
-| 第01章 | python -m examples.tensor_basics | 本轮未运行；前次通过见实验001 |
-| 02–24章 | python -m examples.course_labs --all | 未运行 |
+| 01–24章 | python -m examples.course_labs --all | 合并后未运行；第01章历史实测见实验001 |
 | 测试 | python -m unittest discover -s tests -v | 未运行 |
 | 真实原版 | python -m examples.minimind_smoke --source upstream | 未运行 |
 | 真实注释版 | python -m examples.minimind_smoke --source study | 未运行 |
