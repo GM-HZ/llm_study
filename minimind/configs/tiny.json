@@ -1,0 +1,12 @@
+{
+  "description": "极小真实 MiniMind trainer wiring profile; 合成数据，不用于质量评估",
+  "hidden_size": 64,
+  "num_hidden_layers": 2,
+  "max_seq_len": 96,
+  "max_gen_len": 16,
+  "max_total_len": 256,
+  "batch_size": 2,
+  "epochs": 1,
+  "num_generations": 2,
+  "learning_rate": 0.0005
+}

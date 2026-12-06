@@ -13,3 +13,7 @@
 ## 可独立核验
 
 在能访问 GitHub 的本地环境克隆上述上游并 checkout 固定 commit；对每个导入的相对路径比较 `git hash-object` 与 `git ls-tree` 的 blob SHA。学习文档所指的类/函数均以该固定版本为准。
+
+## 学习注释镜像
+
+本轮建立 study/，镜像全部22个 Python 文件（含两个空 __init__.py）及运行所需 tokenizer/config/requirements/LICENSE，增加独立 STUDY 注释。原始 upstream/ 不变。注释版去标记行文本与上游逐文件对照；本地使用 tools/verify_annotations.py 额外验证 AST。行为变化或优化应通过独立实验分支记录，不得混入注释镜像。

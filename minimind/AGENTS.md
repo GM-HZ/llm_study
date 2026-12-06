@@ -5,7 +5,7 @@
 ## 边界与源码管理
 
 - `upstream/` 是固定版本的原始文本源码基线；不可在此混入教学修改。更新上游时需明确新 commit、许可、差异与回归测试。
-- `examples/` 是独立、带四级注释的教学实现；`tests/` 验证数值、梯度、不变量与行为。必要时后续建立 `study/` 保存注明来源的完整注释版，不能与上游文件混淆。
+- `examples/` 是独立、带四级注释的教学实现；`tests/` 验证数值、梯度、不变量与行为。已建立 `study/` 完整 Python 注释镜像，只添加 STUDY 注释；不得与上游文件或独立教学实现混淆。
 - `docs/` 记录真实架构、调用链、张量契约和学习章节；`experiments/` 记录运行命令、配置、实际结果和未验证项。
 - 开始任务先读 [UPSTREAM.md](UPSTREAM.md)、[源码地图](docs/source-map.md)、[张量契约](docs/tensor-shapes.md)，按真实代码核查，不凭记忆套用标准 MHA 或其他模型的实现。
 - 所有新增或修改的教学代码须有文件级说明、重要函数 docstring、关键语句注释；尤其解释 shape、轴语义、变换原因、公式、dtype/device、内存布局、梯度和边界。
@@ -18,8 +18,12 @@
 在 minimind/ 目录运行：
 
 ```bash
+python tools/verify_annotations.py
 python -m examples.tensor_basics
+python -m examples.course_labs --all
 python -m unittest discover -s tests -v
+# 真实模型依赖安装后：
+python -m examples.minimind_smoke --source study --device cpu
 ```
 
-仅依赖 PyTorch。上游完整环境和脚本启动目录见 [README.md](README.md)，不把独立实验的通过视为上游模型训练已通过。
+注释检查仅需 Python，课程实验需 PyTorch；真实模型需额外依赖。训练、评估通过 [本地验证指南](docs/local-validation.md) 和 tools.run_stage 在独立 workspace 前台执行。--mock-reward 只作 wiring 测试。新增代码未实测时必须注明，不把独立实验的通过视为上游模型训练已通过。

@@ -66,4 +66,4 @@ PretrainDataset 每条读取 text，tokenizer 截断至 max_length-2，加 BOS/E
 
 ## 3. 验证计划
 
-先验证独立 CPU 张量和梯度实验 → 真实 MiniMind 小配置 forward/backward 与缓存一致性 → 合成 JSONL 的 trainer smoke test → 小数据预训练 → checkpoint 恢复对照 → SFT → 选择一种后训练 → 评测。当前只有第一步实际执行。
+先验证独立 CPU 张量和梯度实验 → 真实 MiniMind 小配置 forward/backward 与缓存一致性 → 合成 JSONL 的 trainer smoke test → 小数据预训练 → checkpoint 恢复对照 → SFT → 选择一种后训练 → 评测。第一步已在前次执行。本轮新增了其余阶段的课程实验、真实模型 smoke 和 stage runner，实际运行结果待本地验证。命令与预期产物见 [本地完整验证指南](local-validation.md)。

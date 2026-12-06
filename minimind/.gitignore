@@ -19,3 +19,14 @@ __pycache__/
 /upstream/trainer/runs/
 /runs/
 /artifacts/
+
+/study/dataset/*.jsonl
+/study/dataset/*.parquet
+/study/dataset/*.json
+/study/out/
+/study/checkpoints/
+/study/model_learn_tokenizer/
+/upstream/model_learn_tokenizer/
+/study/trainer/wandb/
+/study/trainer/swanlog/
+/study/trainer/runs/
