@@ -1,6 +1,6 @@
 # MiniMind 模块学习规范
 
-本模块继承仓库根 [AGENTS.md](../AGENTS.md) 和 [文档与代码注释规范](../docs/standards/documentation-and-comments.md)。目标是从零理解模型全流程训练，而不是仅运行已有脚本。
+本模块继承仓库根 [AGENTS.md](../AGENTS.md) 、[文档与代码注释规范](../docs/standards/documentation-and-comments.md) 和 [Python 类型与命名规范](../docs/standards/python-code-style.md)。目标是从零理解模型全流程训练，而不是仅运行已有脚本。
 
 ## 边界与源码管理
 
@@ -9,6 +9,7 @@
 - `docs/` 记录真实架构、调用链、张量契约和学习章节；`experiments/` 记录运行命令、配置、实际结果和未验证项。
 - 开始任务先读 [UPSTREAM.md](UPSTREAM.md)、[源码地图](docs/source-map.md)、[张量契约](docs/tensor-shapes.md)，按真实代码核查，不凭记忆套用标准 MHA 或其他模型的实现。
 - 所有新增或修改的教学代码须有文件级说明、重要函数 docstring、关键语句注释；尤其解释 shape、轴语义、变换原因、公式、dtype/device、内存布局、梯度和边界。
+- examples/、tools/、tests/ 等自主 Python 代码新增或重构时强制完整函数签名类型、关键中间张量类型与描述性命名。固定 upstream/ 与纯注释 study/ 不修改原始签名和变量名；通过注释说明真实类型和数学符号。现有自主实现的类型和命名迁移另行进行，不能因新增规范而声称已合规。
 - 每章至少包含动机、前置知识、直觉、手算、数学、源码位置、可执行实验、正确性验证与进阶问题。没有实际完成的章节标记计划。
 - 首先运行 CPU 小样例，随后单卡 smoke test，再考虑真实数据和多卡；不默认启动收费 GPU、下载大模型或完整数据集。训练数据、权重、缓存和凭据不得提交。
 - 实验结果必须来自真实运行，注明环境与 commit；未测试的 CUDA/ROCm/Transformers 路径明确标记。

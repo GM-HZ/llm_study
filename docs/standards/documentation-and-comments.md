@@ -1,6 +1,6 @@
 # 文档与代码注释规范
 
-本文是根目录 [AGENTS.md](../../AGENTS.md) 的执行细则。目标是使读者从第一次接触 LLM，逐步达到能够独立阅读、实现、调试和优化真实系统的程度。
+本文是根目录 [AGENTS.md](../../AGENTS.md) 的执行细则；Python 代码同时遵守 [类型与命名规范](python-code-style.md)。目标是使读者从第一次接触 LLM，逐步达到能够独立阅读、实现、调试和优化真实系统的程度。
 
 ## 1. 学习文档模板
 
@@ -82,50 +82,51 @@ import torch
 
 
 def causal_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
 ) -> torch.Tensor:
     """计算等长序列的标准 causal self-attention。
 
     Args:
-        q, k, v: [B, H, T, Dh]；同一 device、相同浮点 dtype。
+        query_states, key_states, value_states: [B, H, T, Dh]；同一 device、相同浮点 dtype。
             B=batch，H=head 数，T=序列长度，Dh=head 维度。
     Returns:
-        [B, H, T, Dh]；与 q 相同 dtype。
+        [B, H, T, Dh]；与 query_states 相同 dtype。
     Preconditions:
         Q/K/V 等形，T > 0；仅适用于本例的完整等长序列。
     Complexity:
-        计算 O(B*H*T*T*Dh)，显式 scores 占 O(B*H*T*T) 空间。
+        计算 O(B*H*T*T*Dh)，显式 attention_scores 占 O(B*H*T*T) 空间。
     """
-    assert q.ndim == 4 and q.shape == k.shape == v.shape
-    assert q.dtype == k.dtype == v.dtype
-    assert q.device == k.device == v.device
-    _, _, t, dh = q.shape
-    assert t > 0 and dh > 0
+    assert query_states.ndim == 4 and query_states.shape == key_states.shape == value_states.shape
+    assert query_states.dtype == key_states.dtype == value_states.dtype
+    assert query_states.device == key_states.device == value_states.device
+    sequence_length: int = query_states.shape[-2]
+    head_dimension: int = query_states.shape[-1]
+    assert sequence_length > 0 and head_dimension > 0
 
     # K: [B,H,T,Dh] -> [B,H,Dh,T]；交换最后两轴，
     # 使 query 与每一个 key 的 Dh 特征维度收缩。
-    # 教学版显式用 FP32 计算 scores，以减少低精度溢出风险；
+    # 教学版显式用 FP32 计算 attention_scores，以减少低精度溢出风险；
     # 生产优化版本可能采用 fused kernel，避免显式临时张量。
-    scores = q.float() @ k.float().transpose(-2, -1)
-    # [B,H,T,T]：scores[b,h,i,j] = sum_d Q[b,h,i,d]*K[b,h,j,d]
+    attention_scores: torch.Tensor = query_states.float() @ key_states.float().transpose(-2, -1)
+    # [B,H,T,T]：attention_scores[b,h,i,j] = sum_d Q[b,h,i,d]*K[b,h,j,d]
     # 除 sqrt(Dh) 控制点积尺度，避免维度增大使 softmax 过于饱和。
-    scores = scores / math.sqrt(dh)
+    attention_scores = attention_scores / math.sqrt(head_dimension)
 
     # [T,T] -> 隐式 broadcast 至 [B,H,T,T]。
     # True 代表未来位置 j>i，不允许当前 token 读取。
-    future = torch.ones((t, t), device=q.device, dtype=torch.bool).triu(1)
-    scores = scores.masked_fill(future, float("-inf"))
+    future_token_mask: torch.Tensor = torch.ones((sequence_length, sequence_length), device=query_states.device, dtype=torch.bool).triu(1)
+    attention_scores = attention_scores.masked_fill(future_token_mask, float("-inf"))
 
     # 沿 key 位置 j 归一化，每个 query 的可见权重和为 1。
     # 本例每行至少有自身可见，不产生全 -inf 的 softmax 行。
-    weights = torch.softmax(scores, dim=-1)
+    attention_weights: torch.Tensor = torch.softmax(attention_scores, dim=-1)
 
     # [B,H,T,T] @ [B,H,T,Dh] -> [B,H,T,Dh]；
     # 收缩 key 位置轴 j，输出是可见 value 的加权求和。
     # FP32 参考计算后转回输入 dtype，保留接口契约。
-    return (weights @ v.float()).to(q.dtype)
+    return (attention_weights @ value_states.float()).to(query_states.dtype)
 ```
 
 具体小例子：B=1，H=2，T=3，Dh=4。Q/K/V 均为 [1,2,3,4]，K 转置后为 [1,2,4,3]，scores 为 [1,2,3,3]，输出为 [1,2,3,4]。若随后合并 head，应先转换为 [1,3,2,4] 再合并为 [1,3,8]，必要时解释 contiguous 与 reshape 是否产生拷贝。
@@ -193,6 +194,7 @@ limitations: []
 - [ ] 新手能找到前置知识、动机、手算示例与最小运行命令。
 - [ ] 模块边界、目录职责、入口、跨模块/文件内部时序均清楚。
 - [ ] 重要函数具备参数、返回值、不变量、异常及必要复杂度说明。
+- [ ] 自主 Python 代码的函数签名、类状态与核心变量具备精确类型；命名清楚表达语义，缩写有明确依据。
 - [ ] 关键语句解释原因；张量操作明确前后 shape、轴含义与变换理由。
 - [ ] 关键 dtype、device、梯度、数值稳定、内存布局和并行语义已说明。
 - [ ] 测试覆盖数值、边界、因果性、梯度/状态及适用的回归场景。

@@ -8,6 +8,7 @@
 
 - [AGENTS.md](./AGENTS.md)：所有 Agent 和新增/修改代码遵循的全局学习、注释、张量契约、测试与实验规范。
 - [文档与代码注释规范](./docs/standards/documentation-and-comments.md)：四级注释模板、架构与时序、Attention 张量计算示例、实验记录和验收清单。
+- [Python 类型与命名规范](./docs/standards/python-code-style.md)：强制类型契约、描述性命名、张量语义与静态检查验收。
 
 ## 研究报告
 
