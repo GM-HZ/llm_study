@@ -1,0 +1,201 @@
+# 文档与代码注释规范
+
+本文是根目录 [AGENTS.md](../../AGENTS.md) 的执行细则。目标是使读者从第一次接触 LLM，逐步达到能够独立阅读、实现、调试和优化真实系统的程度。
+
+## 1. 学习文档模板
+
+每个主题依次提供：问题与动机、前置知识、直觉、数学、最小可运行示例、源码地图、工程实现、实验、进阶与限制。对于篇幅较大的主题，拆分为基础篇、实现篇、工程篇；不要简单按源码文件逐一罗列。
+
+建议模块文档结构（按规模裁剪）：
+
+```text
+module/
+  AGENTS.md              # 模块特有约束
+  README.md              # 学习路线和运行入口
+  docs/
+    architecture.md      # 边界、组件、数据流、状态与时序
+    source-map.md        # 路径、类、方法、调用链
+    concepts/            # 公式、原理、手算案例
+    experiments/         # 训练或推理实验及结果
+  src/                   # 带分层注释的学习实现
+  tests/                 # 数值、边界、行为、回归测试
+  examples/              # 最小可执行示例
+  configs/               # 可复现配置
+```
+
+如果保留第三方项目的原始目录布局，不强制改名；新增讲解与学习补丁应明确来源。
+
+### 架构图与源码时序
+
+至少回答：谁调用谁、输入是什么、输出是什么、数据存在哪里、哪些操作改变状态、哪里执行计算、哪里可能失败。静态架构图不能替代运行时序图。
+
+以下图是教学示意，并非仓库当前已经实现的训练引擎。
+
+```mermaid
+sequenceDiagram
+    participant D as DataLoader
+    participant T as Trainer
+    participant M as Model
+    participant O as Optimizer
+    participant C as Checkpoint
+    D->>T: input_ids, labels [B,T]
+    T->>M: forward(input_ids)
+    M-->>T: logits [B,T,V]
+    T->>T: masked loss + backward
+    T->>O: update parameters at accumulation boundary
+    T->>C: save at configured interval
+```
+
+真实模块须补充相关路径、函数、调用条件、异常分支、训练/推理差异以及分布式通信。不画出尚未实现的功能作为当前事实。
+
+## 2. 数学与张量契约
+
+统一符号，但避免不同模块的同名符号混淆：
+
+| 符号 | 含义 |
+|---|---|
+| B | batch size |
+| T | 序列长度 |
+| D | hidden size |
+| H | attention heads |
+| Dh | 每个 head 的维度 |
+| V | 词表大小 |
+| Tq/Tk | query/key 序列长度 |
+| Hq/Hkv | query/KV heads 数量 |
+
+矩阵乘法需要指出收缩轴；broadcast 需要指出虚拟扩展的轴；reduce 指明归约轴、分母及被 mask 元素；reshape 不改变元素数量，transpose 改变轴顺序，二者不能混淆。对分布式操作同时记录逻辑全局形状与每个 rank 的局部形状。
+
+### 教学代码示例：标准多头注意力
+
+下面是标准 MHA 的**示意实现**，不代表当前仓库已经新增此源码，也不覆盖 GQA、KV Cache、RoPE、Dropout、padding mask、FlashAttention 等完整生产功能。
+
+```python
+"""标准 MHA 的 causal attention 教学参考实现。
+
+定位：Transformer attention 子层；假设 Q/K/V 已经投影并拆分 head。
+数据流：QK^T -> 缩放 -> causal mask -> softmax -> 与 V 相乘。
+上游：Q/K/V projection；下游：合并 head 与 output projection。
+"""
+
+import math
+import torch
+
+
+def causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> torch.Tensor:
+    """计算等长序列的标准 causal self-attention。
+
+    Args:
+        q, k, v: [B, H, T, Dh]；同一 device、相同浮点 dtype。
+            B=batch，H=head 数，T=序列长度，Dh=head 维度。
+    Returns:
+        [B, H, T, Dh]；与 q 相同 dtype。
+    Preconditions:
+        Q/K/V 等形，T > 0；仅适用于本例的完整等长序列。
+    Complexity:
+        计算 O(B*H*T*T*Dh)，显式 scores 占 O(B*H*T*T) 空间。
+    """
+    assert q.ndim == 4 and q.shape == k.shape == v.shape
+    assert q.dtype == k.dtype == v.dtype
+    assert q.device == k.device == v.device
+    _, _, t, dh = q.shape
+    assert t > 0 and dh > 0
+
+    # K: [B,H,T,Dh] -> [B,H,Dh,T]；交换最后两轴，
+    # 使 query 与每一个 key 的 Dh 特征维度收缩。
+    # 教学版显式用 FP32 计算 scores，以减少低精度溢出风险；
+    # 生产优化版本可能采用 fused kernel，避免显式临时张量。
+    scores = q.float() @ k.float().transpose(-2, -1)
+    # [B,H,T,T]：scores[b,h,i,j] = sum_d Q[b,h,i,d]*K[b,h,j,d]
+    # 除 sqrt(Dh) 控制点积尺度，避免维度增大使 softmax 过于饱和。
+    scores = scores / math.sqrt(dh)
+
+    # [T,T] -> 隐式 broadcast 至 [B,H,T,T]。
+    # True 代表未来位置 j>i，不允许当前 token 读取。
+    future = torch.ones((t, t), device=q.device, dtype=torch.bool).triu(1)
+    scores = scores.masked_fill(future, float("-inf"))
+
+    # 沿 key 位置 j 归一化，每个 query 的可见权重和为 1。
+    # 本例每行至少有自身可见，不产生全 -inf 的 softmax 行。
+    weights = torch.softmax(scores, dim=-1)
+
+    # [B,H,T,T] @ [B,H,T,Dh] -> [B,H,T,Dh]；
+    # 收缩 key 位置轴 j，输出是可见 value 的加权求和。
+    # FP32 参考计算后转回输入 dtype，保留接口契约。
+    return (weights @ v.float()).to(q.dtype)
+```
+
+具体小例子：B=1，H=2，T=3，Dh=4。Q/K/V 均为 [1,2,3,4]，K 转置后为 [1,2,4,3]，scores 为 [1,2,3,3]，输出为 [1,2,3,4]。若随后合并 head，应先转换为 [1,3,2,4] 再合并为 [1,3,8]，必要时解释 contiguous 与 reshape 是否产生拷贝。
+
+此示例未实际执行，不将其描述为经过测试的代码。
+
+## 3. 专家级解释的补充要求
+
+- 反向传播：哪些变量需要梯度？梯度经过哪些算子？detach 与 no_grad 为什么存在？loss reduction 与梯度累积如何影响梯度尺度？
+- 数值稳定：低精度的范围、累积精度、NaN/Inf、logsumexp、mask 的全遮蔽行。
+- 内存和性能：stride、view、拷贝、GPU kernel、HBM、计算/带宽/通信瓶颈。理论复杂度和实测要分开。
+- 并发和分布式：rank、进程组、global/local shape、通信顺序、同步点、死锁与恢复。
+- 工程取舍：参考实现与优化实现、替代算法、成立条件、适用设备、为什么没有选另一种方案。
+- 版本与来源：论文、官方源码、commit、许可证；上游代码与教学改写分开标识。
+
+## 4. 实验记录模板
+
+```yaml
+experiment: example-name
+status: planned  # planned / running / completed / failed
+question: ""
+hypothesis: ""
+git_commit: ""
+dataset:
+  name: ""
+  revision: ""
+  license: ""
+  filtering: ""
+  mix: {}
+tokenizer:
+  revision: ""
+model:
+  architecture: ""
+  parameters: null
+training:
+  tokens: null
+  context_length: null
+  micro_batch: null
+  global_batch: null
+  gradient_accumulation: null
+  optimizer: ""
+  learning_rate: null
+  schedule: ""
+  dtype: ""
+  seed: null
+environment:
+  gpu: ""
+  gpu_count: null
+  framework: ""
+  versions: {}
+command: ""
+metrics:
+  tokens_per_second: null
+  peak_memory_bytes: null
+  gpu_hours: null
+  loss: null
+artifacts: []
+limitations: []
+```
+
+空值代表未确定或未测量；不得自动填入看似合理的数字冒充实验结果。对照实验需尽量控制数据、token 预算、模型配置、评测设置与随机因素。
+
+## 5. 验收清单
+
+- [ ] 新手能找到前置知识、动机、手算示例与最小运行命令。
+- [ ] 模块边界、目录职责、入口、跨模块/文件内部时序均清楚。
+- [ ] 重要函数具备参数、返回值、不变量、异常及必要复杂度说明。
+- [ ] 关键语句解释原因；张量操作明确前后 shape、轴含义与变换理由。
+- [ ] 关键 dtype、device、梯度、数值稳定、内存布局和并行语义已说明。
+- [ ] 测试覆盖数值、边界、因果性、梯度/状态及适用的回归场景。
+- [ ] 提供真实运行命令、验证结果、未验证项与环境限制。
+- [ ] 文档与实际代码一致；链接、配置、实验记录和来源已同步。
+- [ ] 没有泄露密钥、无许可数据、未经证实的性能声明。
