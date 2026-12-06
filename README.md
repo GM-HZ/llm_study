@@ -22,9 +22,9 @@
 
 | 阶段 | 核心学习内容 | 状态 |
 |---|---|---|
-| 01 数据与 Tokenizer | 数据质量、配比、去重、分词、数据加载 | 规划 |
-| 02 模型架构 | Transformer、Dense/MoE/Hybrid、Attention、数学与张量 | 规划 |
-| 03 预训练 | 随机初始化、loss、梯度、优化器、训练配方 | 规划 |
+| 01 数据与 Tokenizer | 数据质量、配比、去重、分词、数据加载 | MiniMind 学习中 |
+| 02 模型架构 | Transformer、Dense/MoE/Hybrid、Attention、数学与张量 | MiniMind 学习中 |
+| 03 预训练 | 随机初始化、loss、梯度、优化器、训练配方 | MiniMind 已启动：基础实验通过，完整训练待验证 |
 | 04 后训练 | SFT、偏好对齐、RL、工具调用 | 规划 |
 | 05 评测与实验 | benchmark、消融、数据反馈、实验复现 | 规划 |
 | 06 推理引擎 | Prefill/Decode、KV Cache、调度、GPU kernel | 已有 nano-vllm 教程 |
@@ -34,6 +34,7 @@
 
 | 模块 | 主题 | 说明 |
 |:----:|:----:|:----:|
+| [MiniMind](./minimind/) | 从零训练 LLM | 固定上游版本，24章学习路线、真实源码导航、张量契约与可执行教学实验（第一章完成） |
 | [nano-vllm](./nano-vllm/) | LLM 推理引擎 | 通过 ~1200 行代码的轻量级 vLLM 实现，深入理解 LLM 推理引擎的每一个核心概念 |
 
 ## 🚀 Nano-vLLM 学习教程
@@ -87,4 +88,4 @@ python nano-vllm/example.py
 
 ## 📝 License
 
-本仓库中的教程内容采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 协议。nano-vllm 源码遵循其原始 [MIT License](./nano-vllm/LICENSE)。
+本仓库中的教程内容采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 协议。nano-vllm 源码遵循其原始 [MIT License](./nano-vllm/LICENSE)。MiniMind 上游源码及 tokenizer 文件遵循其原始 [Apache-2.0 License](./minimind/upstream/LICENSE)，版本记录见 [UPSTREAM.md](./minimind/UPSTREAM.md)。

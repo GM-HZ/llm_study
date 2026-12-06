@@ -1,0 +1,21 @@
+# 本模块生成物：不提交训练语料、模型权重、日志或凭据。
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+*.pth
+*.pt
+*.safetensors
+*.ckpt
+*.bin
+/upstream/dataset/*.jsonl
+/upstream/dataset/*.parquet
+/upstream/dataset/*.json
+/upstream/out/
+/upstream/checkpoints/
+/upstream/trainer/wandb/
+/upstream/trainer/swanlog/
+/upstream/trainer/runs/
+/runs/
+/artifacts/
