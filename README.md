@@ -2,7 +2,7 @@
 
 > 从零基础到专家级的 LLM 学习、源码阅读、工程实践与研究实验室。
 
-本仓库覆盖从数据、Tokenizer、模型架构、预训练、后训练，到推理引擎、分布式系统、量化和端侧部署的完整知识体系。追求可理解、可定位、可验证、可复现、可迭代，而不是仅仅运行代码。
+本仓库覆盖从数据、Tokenizer、模型架构、预训练、后训练，到推理引擎、分布式系统、量化和端侧部署的完整知识体系。追求可理解、可定位、可验证、可复现、可迭代，而不是仅仅运行代码。**重理解，轻抽象**：详细解释算法与真实源码，不建设通用训练/推理框架或跨平台基础设施。
 
 ## 全局学习与研发规范
 
@@ -18,7 +18,7 @@
 - [测试与质量门禁](./docs/standards/testing-and-quality-gates.md)：静态、单元、集成、设备及交付证据。
 - [硬件与设备兼容](./docs/standards/hardware-compatibility.md)：CPU、Apple MPS、NVIDIA CUDA、AMD ROCm；设备、精度、内核和依赖契约。
 
-四种硬件是长期兼容目标，不代表现有每个模块已支持全部设备。具体状态见 [MiniMind 设备支持矩阵](./minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./nano-vllm/AGENTS.md)。质量门禁规范已定义，自动化 CI 与现有代码迁移须另行实施。
+CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼容目标。支持与不支持的范围明确说明；不预建统一设备管理层。具体状态见 [MiniMind 设备支持矩阵](./minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./nano-vllm/AGENTS.md)。质量验收优先现有本地命令和必要测试；严格类型检查及自动化 CI 按实际需求逐步引入，不另建质量平台。
 
 ## 研究报告
 

@@ -4,7 +4,7 @@
 
 ## 1. 分级 Trace / Debug
 
-下面是统一的设计契约，具体 CLI/配置名由模块实现并记录；不代表已有模块已经支持所有等级。
+下面是可选的观测深度参考，不是统一接口、必做等级或开发计划。按当前学习/排查目标选取需要的信息。
 
 | 级别 | 观测内容 |
 |---|---|
@@ -15,11 +15,11 @@
 | 4 梯度与状态 | requires_grad、grad norm、梯度/参数变化、optimizer step、cache/计算图 |
 | 5 性能 | 按实际设备支持的 profiler、kernel、内存、同步、collective 与时间线 |
 
-核心学习主题必须至少有可执行的观测入口或独立可观测参考实验；实际工程路径适用时提供可选 trace。不是每个模块都要实现五级 profiler，更不允许为追求形式添加无用调试基础设施。
+核心教学计算应通过具名中间变量、手算、独立实验或调试器容易观察。优先直接 print、Python breakpoint、PyTorch hook、已有日志和 profiler；确有反复使用需求时再加局部开关。不得预建统一 trace 系统、等级管理器、事件总线或日志平台。无需每个模块实现所有等级或专门观测入口。
 
 ## 2. 观测字段与示意
 
-事件建议包含 run_id、phase、module、step/layer/rank、tensor_name、shape、dtype、device、backend、所选算法与必要的数值/时间指标。名称与实际代码、数学符号保持对应。区分实际输出和理论预期。
+复杂运行按需记录 run_id、phase、module、step/layer/rank、tensor_name、shape、dtype、device、backend、所选算法与必要的数值/时间指标。简单实验直接打印相关中间量即可，不要求统一事件 schema。名称与实际代码、数学符号保持对应。区分实际输出和理论预期。
 
 示意格式（非实测）：
 
@@ -48,8 +48,8 @@
 
 CUDA/ROCm 可用相应构建的 torch.cuda 计时与内存 API；MPS 使用可用的 torch.mps 同步/内存 API，CPU 使用 perf_counter 与相应进程内存统计。MPS 统一内存、allocator 当前分配和 CUDA peak allocated 不可视为同一指标。GPU profiling 依实际 torch.profiler/厂商工具支持；未测量时报告未测。不要开启高开销 trace 后把结果当正常路径 benchmark。
 
-推理至少区分 TTFT（首 token 延迟）、TPOT（每输出 token 时间）、prefill/decode、tokens/s、P50/P95 等适用指标；训练记录 step wall time、有效 token/s、峰值/可取得的内存、梯度与通信。测量和对照要求见 [研究与实验](research-and-experiments.md)、[硬件兼容](hardware-compatibility.md)。
+进行推理性能研究时区分 TTFT（首 token 延迟）、TPOT（每输出 token 时间）、prefill/decode、tokens/s、P50/P95 等适用指标；训练记录 step wall time、有效 token/s、峰值/可取得的内存、梯度与通信。测量和对照要求见 [研究与实验](research-and-experiments.md)、[硬件兼容](hardware-compatibility.md)。
 
-## 5. 调试验收
+## 5. 调试验收（新增观测逻辑时）
 
 同一 seed、配置、输入、模型状态下，关闭/开启只读观测不应改变数学输出（允许已说明的硬件非确定性容差）；验证输出有界、无敏感信息、无重复 hook、无持久状态污染。真正的性能对比必须关闭教学 trace 或单独记录其成本。

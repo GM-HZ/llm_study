@@ -4,7 +4,7 @@
 
 ## 0. 环境与依赖
 
-先阅读 [设备支持矩阵](hardware-support.md) 与 [全局硬件规范](../../docs/standards/hardware-compatibility.md)。CPU、MPS、CUDA、ROCm 为兼容目标；本轮仅定义规范、核查入口，未实现统一设备适配。
+先阅读 [设备支持矩阵](hardware-support.md) 与 [全局硬件规范](../../docs/standards/hardware-compatibility.md)。CPU、MPS、CUDA、ROCm 按实际需要适配；不支持的功能直接说明。保留现有设备入口，不计划建设统一设备层。以下设备命令是候选检查，非必须逐一完成的全平台测试清单。
 
 建议建立 Python 3.11 环境（上游 numpy 1.26.4 等固定依赖不一定支持最新 Python）。先按 [PyTorch 官方安装指引](https://pytorch.org/get-started/locally/) 选择 CPU/CUDA/ROCm 版本，不盲目安装不匹配的 CUDA wheel。
 
@@ -131,7 +131,7 @@ torchrun --standalone --nproc_per_node=2 train_pretrain.py --hidden_size 64 --nu
 
 ## 5. 当前验证状态与故障定位
 
-本轮已完成文件编写和注释文本对照；未运行新增 PyTorch 实验、AST verifier 或完整 MiniMind trainer。此前执行环境缺少相关模型依赖，且未完成 GPU 验证；本次只升级规范与设备支持说明，不宣称新增任何测试已通过。本地结果以实际命令为准。遇到异常不要跳过失败测试。
+本轮已完成文件编写和注释文本对照；未运行新增 PyTorch 实验、AST verifier 或完整 MiniMind trainer。此前执行环境缺少相关模型依赖，且未完成 GPU 验证；本次只精简规范与设备支持说明，不宣称新增任何测试已通过。本地结果以实际命令为准。遇到异常不要跳过失败测试。
 
 - ImportError：检查 Python、torch 与 transformers/datasets 版本；避免混入别的 model 包。
 - shape mismatch：核查 hidden、layers、Hq/Hkv、V 与 checkpoint；不要依赖 strict=False 静默加载。

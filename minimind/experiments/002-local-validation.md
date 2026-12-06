@@ -32,7 +32,7 @@
 
 ## 跨硬件验收补充（规范升级，未运行）
 
-按 [设备支持矩阵](../docs/hardware-support.md) 逐行记录实际 backend 与 torch device；ROCm 与 NVIDIA 都可能显示 cuda:N，必须记录 CUDA/HIP 构建及物理 GPU。每种设备、功能和精度独立验收，不能复制另一设备结果。
+按实际实验需要参考 [设备支持矩阵](../docs/hardware-support.md)，仅填写本次涉及的设备，其他标记未测试、不支持或不适用；记录实际 backend 与 torch device。ROCm 与 NVIDIA 都可能显示 cuda:N，必须记录 CUDA/HIP 构建及物理 GPU。每种设备、功能和精度独立验收，不能复制另一设备结果。
 
 | 后端 | 实际设备/OS/torch/driver | 实际 dtype | 真实模型 smoke | trainer/AMP | 分布式 | 性能与复现 |
 |---|---|---|---|---|---|---|

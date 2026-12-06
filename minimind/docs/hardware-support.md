@@ -1,6 +1,6 @@
 # MiniMind 当前设备支持与迁移计划
 
-本页根据固定上游及现有仓库源码静态检查，记录兼容目标、候选路径和待验证项。规范版本日期 2026-12-06；本次未运行新的训练、GPU、MPS 或 ROCm 测试。全局契约见 [hardware-compatibility.md](../../docs/standards/hardware-compatibility.md)。
+本页根据固定上游及现有仓库源码静态检查，记录实际支持范围、候选路径和待验证项。规范版本日期 2026-12-06；本次未运行新的训练、GPU、MPS 或 ROCm 测试。全局契约见 [hardware-compatibility.md](../../docs/standards/hardware-compatibility.md)。
 
 ## 1. 当前实现事实
 
@@ -17,12 +17,12 @@
 
 ## 2. 实际状态矩阵
 
-状态：历史部分通过＝有旧版本小样例记录，当前版本需重验；候选＝有入口但未实际运行；待适配＝通用设备契约尚未建立；专用/不适用＝当前路径的明确范围。
+状态：历史部分通过＝有旧版本小样例记录，当前版本需重验；候选＝有入口但未实际运行；待适配＝当前未支持，只有实际需要时才适配；专用/不适用＝当前路径的明确范围。
 
 | 功能 | CPU | Apple MPS | NVIDIA CUDA | AMD ROCm |
 |---|---|---|---|---|
 | Tokenizer/JSONL/数据基础 | CPU 候选 | CPU 数据侧处理 | CPU 数据侧处理 | CPU 数据侧处理 |
-| 24章教学实验 | 第01章有历史实测；完整24章待重验 | 待适配 | 待适配 | 待适配 |
+| 24章教学实验 | 第01章有历史实测；完整24章待重验 | CPU 参考，不要求移植 | CPU 参考，不要求移植 | CPU 参考，不要求移植 |
 | 真实 FP32 模型 smoke（dense/MoE/cache） | 候选 | 候选 | 候选 | HIP 构建下候选 |
 | Pretrain/SFT/LoRA/DPO 实际 trainer | 候选 | 待适配/审计 | 候选 | 候选，需 ROCm 依赖及 AMP 验证 |
 | PPO/GRPO/CISPO/Agent/蒸馏 | 候选，依赖与实际运行待验证 | 待适配/审计 | 候选 | 候选，需算子/依赖/奖励模型验证 |
@@ -63,12 +63,12 @@ python -m examples.minimind_smoke --source study --device cuda:0
 
 MPS 完整 trainer 不作为当前推荐路径；先验证 FP32 模型及算子再实施适配。CUDA/ROCm trainer 单独按 [本地验证指南](local-validation.md) 运行，选硬件支持的 float16/bfloat16、独立 workspace；当前原版可能进行 BF16 到 FP16 回退，应记录实际选择，未来自主实现须按全局显式 fallback 规则改造。不要把上述相同 cuda:0 命令理解为两个厂商同时被验证。
 
-## 4. 迁移顺序（计划）
+## 4. 后续适配原则（按需，不建设框架）
 
-1. 保持原始/注释基线，建立真实 CPU 测试与类型/命名重构基线。
-2. 自主代码建立最小 typed backend/precision 配置与探测；CPU、MPS、CUDA、ROCm 明确选择和失败策略。
-3. 通用课程按功能解除硬编码 CPU 或明确保留 CPU 数学参考；添加 MPS/CUDA/HIP 的独立 tensor、Dense/MoE、KV cache 数值对照。
-4. 在自主 trainer 或明确改写分支统一设备迁移、AMP、dtype、随机状态、checkpoint、日志/计时与资源统计，逐阶段验证训练。
-5. 适用时扩展 DDP、fused kernel、编译、RL rollout/服务与真实性能。设备专用路径不强行全平台支持。
+- 先验证现有 CPU 教学实验和真实模型 smoke，保持原项目结构、原版及纯注释镜像。
+- 当前需要在某个设备运行时，优先使用现有 --device、torch.device、.to(device) 和原生精度接口；发现具体不兼容算子或 AMP 问题才进行局部适配。
+- CPU 教学数学不要求迁移到每个 GPU。MPS、CUDA、ROCm 的完整 trainer、AMP、DDP、compile、RL 或特定内核仅在实际研究/使用需要时验证或适配，不要求覆盖所有组合。
+- 不建设统一设备管理层、跨后端接口、统一 profiler 或新的设备 CLI。原版/注释镜像仍保持行为；确需修改时在自主实现或明确的学习改写中进行，保留对照。
+- 无法支持的功能直接说明；有候选路径但未测试则标记未验证。实际运行记录必要的设备、dtype、依赖、命令和结果。可填入 [实验002](../experiments/002-local-validation.md) 或独立实验。
 
-每个阶段按 feature/backend/dtype 保存实测环境和结果。未提供设备时只实现与记录候选路径，不能声称完成硬件适配。后续验证记录填入 [实验002](../experiments/002-local-validation.md) 或独立实验。
+当前设备矩阵用于记录已有路径及限制，不是待完成的全平台开发清单。
