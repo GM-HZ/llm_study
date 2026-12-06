@@ -6,24 +6,62 @@
 
 先阅读 [设备支持矩阵](hardware-support.md) 与 [全局硬件规范](../../docs/standards/hardware-compatibility.md)。CPU、MPS、CUDA、ROCm 按实际需要适配；不支持的功能直接说明。保留现有设备入口，不计划建设统一设备层。以下设备命令是候选检查，非必须逐一完成的全平台测试清单。
 
-建议建立 Python 3.11 环境（上游 numpy 1.26.4 等固定依赖不一定支持最新 Python）。先按 [PyTorch 官方安装指引](https://pytorch.org/get-started/locally/) 选择 CPU/CUDA/ROCm 版本，不盲目安装不匹配的 CUDA wheel。
+[pyproject.toml](../pyproject.toml) 提供标准项目元数据：Python >=3.11,<3.13，默认 .python-version 为 3.11；基础课程 torch>=2.6（参考上游推荐下限，具体组合需验证）。不打包安装项目，无需再运行 uv init，也不强制使用 uv。所有命令在 minimind/ 目录执行。
+
+### 方案 A：uv（推荐）
+
+安装 uv 后，首次初始化：
 
 ```bash
 git clone https://github.com/GM-HZ/llm_study.git
 cd llm_study/minimind
-python -m venv .venv
-# Linux/macOS
+uv venv --python 3.11
+
+# Linux/Windows：只运行 CPU 基础课程
+uv pip install --torch-backend=cpu -r pyproject.toml
+
+# 验证第01章，使用已有环境，不自动同步/替换依赖
+uv run --no-sync python -m examples.course_labs --chapter 1
+
+# 可选：真实 tokenizer、Dataset、模型 smoke
+uv pip install --torch-backend=cpu -r pyproject.toml --extra smoke
+```
+
+已有虚拟环境时不要重复创建；需要不同硬件构建时建议使用独立环境。上面 CPU 安装命令不用于 Apple Silicon、CUDA 或 ROCm 环境：
+
+- Apple Silicon：在相容的 macOS/Python 环境中使用 `uv pip install -r pyproject.toml` 安装匹配的 PyPI PyTorch wheel；需要 smoke 时加 `--extra smoke`。是否可用 MPS 由实际 torch 和系统验证。
+- CUDA / ROCm：从 [PyTorch 官方安装指引](https://pytorch.org/get-started/locally/) 选择设备与系统匹配的安装命令，将 pip 替换为 uv pip；也可按 [uv 的 PyTorch 指南](https://docs.astral.sh/uv/guides/integration/pytorch/) 使用当前 uv 支持的 `--torch-backend` 指定相应构建。官方安装命令优先，torch 版本须满足课程基线。安装后需要 smoke 时可直接运行 `uv pip install -r requirements-smoke.txt`，不主动重新选择 torch 构建。
+- uv 的 `--torch-backend` 只适用于 uv pip 接口；auto 可能退回 CPU，GPU 用户务必检查实际构建。旧 uv 不支持该参数时，可使用官方指定的 wheel index 或 pip。
+
+后续文档里的 python 命令可以在激活环境后原样执行（Linux/macOS：`source .venv/bin/activate`；Windows PowerShell：`.venv\Scripts\Activate.ps1`），或者不激活并使用 `uv run --no-sync python ...`。
+
+项目没有预生成通用 uv.lock：不同 PyTorch wheel 构建需要不同安装来源，且本次没有执行联网解析。若仅接受默认 PyPI 构建，可自行选择普通 uv sync/uv lock 工作流；已按设备手工安装的环境不要直接同步，以免更换或移除设备/训练依赖。需要复现某次实验时记录实际 Python、torch 构建及依赖版本，可用 uv pip freeze 留存该环境记录；不要求不同设备共享一个锁文件。
+
+### 方案 B：venv + pip（或已有 Conda 环境）
+
+```bash
+# 使用本机安装的 Python 3.11 创建环境（Windows 可用 py -3.11）
+python3.11 -m venv .venv
 source .venv/bin/activate
-# Windows PowerShell: .venv\\Scripts\\Activate.ps1
-# 按本机硬件安装 torch，再检查
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+
+# Linux/Windows CPU-only 示例；其他后端使用官方对应安装命令
+python -m pip install "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
+# Apple Silicon 使用 python -m pip install "torch>=2.6"
+# 可选真实 smoke：
+python -m pip install -r requirements-smoke.txt
+```
+
+Conda 或其他环境管理方式也可使用，只需满足实际 Python 与依赖契约。不要安装全部上游依赖来运行基础24章。
+
+### 检查实际环境（两种方案通用）
+
+```bash
+python --version
 python -c "import torch; print(torch.__version__, 'CUDA build:', torch.version.cuda, 'HIP build:', torch.version.hip); print('GPU API:', torch.cuda.is_available(), 'MPS:', torch.backends.mps.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'no cuda/HIP GPU')"
 ```
 
-仅课程实验依赖 torch。真实 smoke 与训练器额外依赖：
-
-```bash
-python -m pip install -r requirements-smoke.txt
-```
+本次配置在临时目录使用 uv 0.10.0 初始化项目并解析 TOML、检查依赖声明；没有实际创建 Python 3.11 环境、联网解析/安装依赖或运行24章。当前执行环境只有 Python 3.13，目标环境请本地验证。
 
 如实际 RL/部署缺少依赖，按错误及 [上游完整 requirements](../study/requirements.txt) 安装对应包；完整依赖包括 Web/API、SGLang 外部服务等可选路径，不必一开始全部装。NVIDIA CUDA 与 AMD ROCm 的 torch 构建/安装方式不同，但 HIP 构建仍使用 cuda:N 和 torch.cuda 接口，通过 torch.version.hip 确认 AMD 后端。Apple MPS 使用 mps，原版 trainer 含 CUDA AMP/NCCL 等逻辑，不保证 MPS 完整训练；先用 CPU，MPS 仅做明确候选 smoke。低精度按实际硬件、torch 版本和算子支持选择，记录 requested/actual dtype；不能将原版自动回退视为无影响。
 

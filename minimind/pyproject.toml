@@ -1,0 +1,21 @@
+[project]
+name = "minimind-study"
+version = "0.1.0"
+description = "MiniMind learning labs and source study"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+# 基础课程仅需要 PyTorch；具体 CPU/CUDA/ROCm 构建由安装时选择。
+dependencies = ["torch>=2.6"]
+
+[project.optional-dependencies]
+# 与 requirements-smoke.txt 保持一致；真实 tokenizer、Dataset 与模型 smoke。
+smoke = [
+    "transformers==4.57.6",
+    "datasets==3.6.0",
+    "pyarrow>=15.0.0,<26",
+    "numpy==1.26.4",
+]
+
+[tool.uv]
+# 源码直接运行，不作为 Python distribution 安装。
+package = false

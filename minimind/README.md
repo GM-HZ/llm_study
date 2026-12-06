@@ -13,12 +13,30 @@
 
 全局规范已升级为九项专项标准（见根 [AGENTS.md](../AGENTS.md)）；本轮优先升级24章自主课程代码及文档；原版、纯注释镜像和已有 stage runner/真实模型 smoke 不进行全面重构。遵循「重理解，轻抽象」：保留原项目结构，观测、性能、设备兼容和工程辅助设施按需实现；四种设备不是全功能兼容目标。
 
+## 环境初始化（uv 推荐，不强制）
+
+本模块已有 [pyproject.toml](pyproject.toml)，默认推荐 Python 3.11，依赖范围支持 3.11–3.12；这不是发布用 Python 包，也无需重新执行 uv init。基础24章只安装 PyTorch，真实数据/模型 smoke 再按需安装可选依赖。
+
+```bash
+# 从 llm_study/minimind/ 执行；已有环境可直接使用，无需重复创建
+uv venv --python 3.11
+# CPU-only 示例（Linux/Windows）；Apple Silicon 用下一段说明
+uv pip install --torch-backend=cpu -r pyproject.toml
+uv run --no-sync python -m examples.course_labs --chapter 1
+# 需要真实 MiniMind smoke 时，在同一环境选择相同 torch 后端
+uv pip install --torch-backend=cpu -r pyproject.toml --extra smoke
+```
+
+Apple Silicon 使用 PyPI 的匹配 macOS PyTorch wheel：`uv pip install -r pyproject.toml`；CUDA/ROCm 按 [PyTorch 官方安装指引](https://pytorch.org/get-started/locally/) 选择 wheel/index，或使用相容 uv 的 `--torch-backend` 明确指定。不要对已手动安装特定 GPU wheel 的环境盲目执行 `uv sync` 或不带 `--no-sync` 的 `uv run`。
+
+不使用 uv 也可以：创建/激活 Python 3.11 venv 或 Conda 环境，按实际硬件 `python -m pip install` 对应的 torch（课程基线 >=2.6），再按需安装 `requirements-smoke.txt`。详细步骤、环境检查、完整训练依赖及限制见 [本地验证指南](docs/local-validation.md#0-环境与依赖)。本次仅初始化配置并检查 TOML/依赖声明，未安装目标设备依赖或完成模型测试；未生成通用 uv.lock。
+
 ## 从这里开始
 
 [本地完整验证指南](docs/local-validation.md) · [设备支持矩阵](docs/hardware-support.md) · [架构](docs/architecture.md) · [源码地图](docs/source-map.md) · [训练时序](docs/training-sequence.md) · [张量契约](docs/tensor-shapes.md) · [AGENTS.md](AGENTS.md)
 
 ```bash
-# 从 llm_study/minimind/ 运行，建议 Python 3.11，先按本机硬件安装 PyTorch
+# 从 llm_study/minimind/ 运行，先激活上述虚拟环境（或使用 uv run --no-sync python）
 python tools/verify_annotations.py
 python -m examples.course_labs --all
 # 也可单独执行任意章节（1–24）
@@ -87,6 +105,8 @@ python -m tools.run_stage sft
 
 ```text
 minimind/
+  pyproject.toml        # 项目依赖；uv 可选，不绑定包管理器
+  .python-version       # 默认推荐 Python 3.11
   upstream/            # 固定原始源码、tokenizer、Apache-2.0
   study/               # 注释镜像（只加 STUDY 注释）
   docs/chapters/        # 24章学习正文

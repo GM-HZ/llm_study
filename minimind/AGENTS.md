@@ -22,7 +22,14 @@
 - 适配应在自主代码或独立学习改写中进行；不破坏 upstream/study 的语义对照。CPU 路径不依赖厂商专用扩展；显式设备/精度请求失败时不静默 fallback。
 - 默认小规模、前台执行，先验证无外部数据的数学和模型，再扩大数据、GPU 和多卡规模。未经授权不得启动收费或长时间训练。
 
-## 3. 当前可执行验证
+## 3. 环境初始化与依赖
+
+- [pyproject.toml](pyproject.toml) 声明自主课程的基础依赖 torch>=2.6 和可选 smoke 依赖；Python 范围 3.11–3.12，.python-version 默认推荐 3.11（尚未逐一验证版本组合）。
+- 推荐 uv，但不强制；可使用 venv/pip、Conda 或已有相容环境。非打包项目，不新建 main.py、src/ 或其他框架。初始化命令及 pip 替代方案见 [本地验证指南](docs/local-validation.md#0-环境与依赖)。
+- 根据实际设备选择 PyTorch 构建。uv 的推荐路径为 uv venv + uv pip install（可选 --torch-backend），运行使用已激活环境的 python -m 或 uv run --no-sync python -m；不要对手工配置的 GPU 环境盲目执行 uv sync 或自动同步。
+- 保持 smoke extra 与 requirements-smoke.txt 一致；完整训练/部署依赖仍按实际使用安装 study/requirements.txt，不修改固定上游依赖。暂不提交未解析的 uv.lock 或特定 GPU 的统一锁；正式实验记录实际安装版本。
+
+## 4. 当前可执行验证
 
 在 minimind/ 目录运行：
 

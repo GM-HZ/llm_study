@@ -1,4 +1,5 @@
-# Install hardware-specific PyTorch separately. Pin the fixed upstream transformer/dataset interfaces.
+# Install hardware-specific PyTorch separately (see pyproject.toml for the course baseline).
+# Keep these four smoke dependencies aligned with the smoke extra in pyproject.toml.
 transformers==4.57.6
 datasets==3.6.0
 pyarrow>=15.0.0,<26

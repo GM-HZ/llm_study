@@ -35,7 +35,7 @@
 
 ## 3. 本地环境确认与候选命令
 
-按设备单独安装匹配的 PyTorch 和 requirements-smoke.txt；不在同一环境随意混装 CUDA/ROCm wheel。先用以下命令确认实际构建：
+按 [本地验证指南](local-validation.md#0-环境与依赖) 选择 uv 或 pip/Conda 环境。按设备单独安装匹配的 PyTorch 和可选 smoke 依赖；不在同一环境随意混装 CUDA/ROCm wheel，不用自动同步覆盖已选择的 GPU 构建。先用以下命令确认实际构建：
 
 ```bash
 python -c "import torch; print('torch:', torch.__version__); print('cuda build:', torch.version.cuda, 'hip build:', torch.version.hip); print('cuda API available:', torch.cuda.is_available(), 'count:', torch.cuda.device_count()); print('MPS built:', torch.backends.mps.is_built(), 'available:', torch.backends.mps.is_available())"
