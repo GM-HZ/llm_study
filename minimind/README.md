@@ -6,11 +6,12 @@
 
 - 固定上游版本与许可；[UPSTREAM.md](UPSTREAM.md) 记录原版 31 个文本文件。
 - [study/](study/) 为全部22个 Python 文件（含2个空包初始化文件）的教学注释镜像，20个非空文件新增关键注释；原版仍在 [upstream/](upstream/)。
-- 24章课程全部使用统一的 examples/course_labs.py 入口（lab01–lab24），包含逐章可执行实验和不变量断言。第01章基础算子供后续章节复用。
+- 24章 V2：全部升级数学手算、代码对应、练习与答案；自主课程代码按六个知识领域拆分，完整类型签名、描述性命名及具名中间张量；保留统一 examples.course_labs 入口（lab01–lab24）。
+- 新增独立 AdamW、稳定 CE、GQA/SDPA 数值对照、RoPE 相对位置、MoE 手算、KL 梯度；PPO bandit、DPO TinyLM、受限工具动作 Agent RL、held-out CE/PPL 与 checkpoint roundtrip。它们是教学参考，并不等价真实 LLM 能力或正式训练配方。
 - 真实 MiniMind 小模型 smoke test；预训练、SFT、LoRA、DPO、PPO、GRPO、CISPO、Agent、蒸馏、评测与导出的隔离工作目录运行器。
-- 本次新增代码、真实 trainer、MPS/CUDA/ROCm/DDP 运行尚待本地验证，**不宣称已全部测试通过**。第01章合并前的历史实测仍见 [实验001](experiments/001-tensor-basics.md)。本次对照注释进行了逐文件去除注释文本一致性检查；AST 与实际执行由本地验证入口检查。
+- V2 新代码及真实 tokenizer/Dataset、trainer、MPS/CUDA/ROCm/DDP 尚待本地运行；本轮仅作仓库结构、接口、引用与源码审查，未运行 Python 语法/严格类型检查和新增测试。执行环境无法拉取远端源码。第01章旧版本实测见 [实验001](experiments/001-tensor-basics.md)，V2 验收见 [实验003](experiments/003-course-v2.md)。原始源码与注释镜像不变。
 
-全局规范已升级为九项专项标准（见根 [AGENTS.md](../AGENTS.md)）；现有课程、源码和工具尚需逐步迁移至严格类型、命名、数学和教学验收要求。遵循「重理解，轻抽象」：保留原项目结构，观测、性能、设备兼容和工程辅助设施按需实现；四种设备不是全功能兼容目标。
+全局规范已升级为九项专项标准（见根 [AGENTS.md](../AGENTS.md)）；本轮优先升级24章自主课程代码及文档；原版、纯注释镜像和已有 stage runner/真实模型 smoke 不进行全面重构。遵循「重理解，轻抽象」：保留原项目结构，观测、性能、设备兼容和工程辅助设施按需实现；四种设备不是全功能兼容目标。
 
 ## 从这里开始
 
@@ -26,6 +27,7 @@ python -m unittest discover -s tests -v
 
 # 安装真实 MiniMind smoke 的依赖后
 python -m pip install -r requirements-smoke.txt
+python -m examples.tokenizer_dataset_smoke --source study
 python -m examples.minimind_smoke --source study --device cpu
 python -m examples.minimind_smoke --source upstream --device cpu
 
@@ -36,6 +38,19 @@ python -m tools.run_stage sft
 ```
 
 完成上述基础检查后，按运行指南执行后训练。所有真实 trainer 在 runs/ 下隔离运行，默认 CPU tiny profile，无需下载大数据；--mock-reward 仅为 RL 测试桩，不是正式训练奖励模型。模型质量和资源扩展另行实测。
+
+## 课程源码导航（V2）
+
+| 章节 | 直接阅读的实现 |
+|---|---|
+| 01–04 | [fundamentals.py](examples/fundamentals.py) |
+| 05–06 | [data_processing.py](examples/data_processing.py) |
+| 07–11 | [model_architecture.py](examples/model_architecture.py) |
+| 12–16 | [pretraining.py](examples/pretraining.py) |
+| 17–23 | [post_training.py](examples/post_training.py) |
+| 24 | [end_to_end.py](examples/end_to_end.py) |
+
+[course_labs.py](examples/course_labs.py) 只负责显式导入、章节号、seed 与 JSON 输出，无插件框架。需要真实词表/数据边界时读 [tokenizer_dataset_smoke.py](examples/tokenizer_dataset_smoke.py)；真实原版模型读 [minimind_smoke.py](examples/minimind_smoke.py)。
 
 ## 24章学习路线
 
@@ -76,7 +91,7 @@ minimind/
   study/               # 注释镜像（只加 STUDY 注释）
   docs/chapters/        # 24章学习正文
   docs/local-validation.md
-  examples/            # 独立教学代码、真实 MiniMind smoke
+  examples/            # 六个领域文件 + 统一 course_labs CLI + tokenizer/model smoke
   tests/               # 数值、梯度、命令与 fixture 回归
   tools/               # 注释验证、合成数据、stage runner、评测导出
   configs/tiny.json    # 极小真实训练配置

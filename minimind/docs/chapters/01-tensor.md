@@ -2,7 +2,7 @@
 
 本章目标：初学者能够读懂 MiniMind 中的张量维度转换、Attention 点积、next-token loss 和一次参数更新。高级目标：区分数学计算与内存布局变化，并能独立验证 shape 和梯度。
 
-前置知识：Python 基本语法即可。建议在终端运行 [统一课程实验](../../examples/course_labs.py) 的 `lab01`、`split_heads`、`attention_scores`、`next_token_loss` 和 `train_one_step` 并逐步打印中间量。真实源码参考 [Attention.forward / MiniMindForCausalLM.forward](../../upstream/model/model_minimind.py)。
+前置知识：Python 基本语法即可。建议在终端运行 [基础实验源码](../../examples/fundamentals.py) 的 `lab01`、`split_heads`、`attention_scores`、`next_token_loss` 和 `train_one_step` 并逐步打印中间量。真实源码参考 [Attention.forward / MiniMindForCausalLM.forward](../../upstream/model/model_minimind.py)。
 
 ## 1. 从一个数字到模型
 
@@ -20,14 +20,36 @@
 用 x = arange(24).reshape(1,3,8) 表示 1 条样本、3 个 token、每个 token 8 个特征。若要拆为 2 个 head，每个 head 有 4 个特征：
 
 ```python
-x = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
-q = x.reshape(1, 3, 2, 4).transpose(1, 2)
+hidden_states: torch.Tensor = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+query_states: torch.Tensor = hidden_states.reshape(1, 3, 2, 4).transpose(1, 2)
 # [1,3,8] -> [1,3,2,4] -> [1,2,3,4]
 ```
 
 第1个 token（索引0）的两个 head 分别为 [0,1,2,3] 和 [4,5,6,7]；第2个 token 的第二个 head 为 [12,13,14,15]。直接 reshape 为 [1,2,3,4] 会错误地将 token 与 head 的排列混合。元素数量相等不代表语义正确。
 
 reshape 改变分组，transpose 交换轴，通常只是改变 stride（相邻逻辑元素在底层存储中的间隔），不是数值计算。view 要求满足相容 stride；reshape 可能复制，contiguous 可能分配新内存。broadcast 在兼容的大小1轴上逻辑扩展，例如 [T,Dh] → [T,1,Dh] 再与 [B,T,H,Dh] 相乘，不需要手动逐 token 循环。加法/乘法的输出 shape 不能仅根据元素个数判断。
+
+### 补充：布局与实际元素
+
+以 [B=1,T=3,D=8] 的连续张量为例，底层顺序是 0…23；拆成两个 head 后，实际内容为：
+
+| token | head 0 | head 1 |
+|---|---|---|
+| 0 | [0,1,2,3] | [4,5,6,7] |
+| 1 | [8,9,10,11] | [12,13,14,15] |
+| 2 | [16,17,18,19] | [20,21,22,23] |
+
+原 shape [1,3,8] 的 stride=(24,8,1)；reshape [1,3,2,4] 后为 (24,8,4,1)，transpose 得 [1,2,3,4]、stride=(24,4,8,1)。head 0 的三个 token 仍需每次跨8个元素访问，不能把 shape 相等误当存储顺序相等。若合头，先交换回 T/H 再 reshape。连续性与实际拷贝使用 stride/is_contiguous 观察，而不是根据算子名称猜测。
+
+广播的具体数值：列 [[1],[2]] [2,1] 加行 [[10,20,30]] [1,3]，结果 [[11,21,31],[12,22,32]] [2,3]；维度从右向左对齐，只有相同或大小1可广播。广播与矩阵乘法不同，后者会收缩特征轴。
+
+```python
+hidden_states: torch.Tensor = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+query_states: torch.Tensor = split_heads(hidden_states, 2)
+print(query_states.shape, query_states.stride(), query_states[0, 1, 1])
+```
+
+`split_heads`、`attention_scores`、`next_token_loss`、`reference_cross_entropy` 均位于 [fundamentals.py](../../examples/fundamentals.py)，第13章详解 CE 的独立实现。以上数值为可手算预期，V2 实际输出以运行结果为准。
 
 ## 3. 点积与矩阵乘法
 
@@ -88,5 +110,9 @@ python -m unittest discover -s tests -v
 - fp16 matmul 在何处可能溢出？为何 cast 到 FP32 的位置影响数值？
 - 显式 attention scores 消耗 O(B·H·Tq·Tk) 空间；为什么序列长度翻倍会使同长 attention 的 scores 大小变为四倍？
 - 自己打印梯度，验证 mask、shape 与数学公式；进一步改变 B/T/H/Dh，不要仅检查程序能运行。
+
+**练习与答案。** 先预测 [2,1,4] 与 [1,3,4] 相加的 shape，再验证；答案 [2,3,4]。若 [2,3,4] 与 [2,4,3] 逐元素相加，末轴4与3不兼容。再试将 [1,3,8] 直接 reshape 为 [1,2,3,4]，检查 head 1、token 1 不是 [12,13,14,15]，因为只重分组而没交换 T/H。验收：能独立写出 split/merge 的布局与点积手算，并通过原有五项回归。
+
+> V2：正文和代码已改写；当前版本待本地运行。实验001仅保留历史实测。
 
 下一章：[计算图、链式法则和 Autograd](02-autograd.md)。先独立解释本章中的每一步形状变化和梯度。

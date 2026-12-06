@@ -8,8 +8,8 @@
 - [study/](study/) 是仅增加 STUDY 注释的可逆镜像，保持原始文本/AST 契约；具体约束见 [study/AGENTS.md](study/AGENTS.md)。不能在此混入 typed、命名重构或硬件适配。
 - examples/ 为自主教学参考与真实模型 smoke，tools/ 为运行/评测辅助，tests/ 为数值、梯度、状态、schema 和集成验证；这些新增/修改代码必须遵守全局类型、命名、架构与硬件规范。若需要完整的 typed/跨平台 MiniMind 改写版，采用独立明确的自主实现或实验分支，记录与上游的差异。
 - docs/ 包含 [架构](docs/architecture.md)、[源码地图](docs/source-map.md)、[训练时序](docs/training-sequence.md)、[张量契约](docs/tensor-shapes.md)、[24章课程](README.md)；开始任务先读对应文档与真实代码。不要把普通 MHA 的形状套到 GQA。
-- 每章按全局教学流程组织，提供手算实际数值、数学与代码映射、必要的原理级参考、可通过具名变量或简单实验观察的中间量、常见错误、独立练习与适用层级的能力验收。无需为每章建设独立 trace 系统或五套实现。已有24章保留，但新增要求逐章迁移，不宣称已经全部符合新版规范。
-- 统一运行入口为 examples.course_labs（lab01–lab24）。未来按知识领域拆分实现也须保持 CLI/章节注册契约，避免全部代码集中到巨型文件。
+- 每章按全局教学流程组织，提供手算实际数值、数学与代码映射、必要的原理级参考、可通过具名变量或简单实验观察的中间量、常见错误、独立练习与适用层级的能力验收。无需为每章建设独立 trace 系统或五套实现。24章 V2 已重写相应课程代码与正文；仍需通过本地测试和严格类型检查，不能仅凭文档宣称完全合规。
+- 统一运行入口为 examples.course_labs（lab01–lab24）。已按 fundamentals/data_processing/model_architecture/pretraining/post_training/end_to_end 六个领域拆分；直接导入 lab01–lab24，不增加插件或课程框架。保持 CLI 契约。
 - experiments/ 保存真实命令、配置、版本、数据、硬件、结果及失败，runs/ 保存本地重型产物；不将语料、权重、缓存或凭据提交 Git。mock reward 仅为 wiring 测试。
 
 ## 2. 硬件兼容与适配边界
@@ -32,9 +32,10 @@ python -m examples.course_labs --all
 python -m examples.course_labs --chapter 1
 python -m unittest discover -s tests -v
 # 安装真实模型依赖后：
+python -m examples.tokenizer_dataset_smoke --source study
 python -m examples.minimind_smoke --source study --device cpu
 ```
 
 注释检查只需 Python，教学实验需 PyTorch；真实模型需额外依赖。设备候选路径和分阶段 trainer 命令见 [本地验证指南](docs/local-validation.md)；实际结果及阻塞记入实验记录。所有代码、静态、单元、集成、设备、性能与复现状态分别报告；不把 Git 提交、dry run 或 CPU 实验通过当作 GPU/完整训练通过。
 
-本次规范调整不代表历史类型命名迁移或新增设备测试已完成。详细类型、命名、数学、注释和正确性仍是强制要求；调试、设备适配、性能实验和自动化 CI 按需增加，不再规划统一 trace 或设备层。
+V2 课程函数签名及关键变量已改写，历史 stage runner、真实模型 smoke 等不在本次全面类型迁移范围内；严格类型检查与新增设备测试仍待验证。详细类型、命名、数学、注释和正确性仍是强制要求；调试、设备适配、性能实验和自动化 CI 按需增加，不再规划统一 trace 或设备层。

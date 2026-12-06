@@ -1,6 +1,6 @@
 # 第20章：PPO、GRPO、CISPO：在线强化学习
 
-> 状态：课程正文、配套实验代码及验收条件已编写；本次新增运行路径待本地验证。代码来源是固定 MiniMind 上游的学习注释版与独立教学参考实现，二者不混淆。
+> V2：正文、数学参考与实验已升级，当前版本待本地运行验证。手算为理论预期；真实结果以命令输出为准。独立教学实现与固定 MiniMind 上游区分。
 
 ## 1. 问题与学习目标
 
@@ -10,20 +10,36 @@
 
 ## 2. 直觉、数学与手算
 
-PPO ratio r=exp(logπ−logπ_old)，目标 min(rA,clip(r,1−ε,1+ε)A)，GAE δ_t=r_t+γV_{t+1}−V_t，A_t=δ_t+γλA_{t+1}。GRPO 同 prompt 的 G 个奖励 [1,3]，mean=2,std=1，优势约[-1,1]，不训练 critic。CISPO 对 ratio 上界裁剪并 detach，再乘 A·logπ；它与 GRPO 的梯度路径不同。KL k3=exp(logπ_ref−logπ)−(logπ_ref−logπ)−1。
+PPO ratio 记为 ρ=exp(logπ−logπ_old)，目标 min(ρA,clip(ρ,1−ε,1+ε)A)，GAE δ_t=reward_t+γV_{t+1}−V_t，A_t=δ_t+γλA_{t+1}。GRPO 同 prompt 的 G 个奖励 [1,3]，mean=2,std=1，优势约[-1,1]，不训练 critic。CISPO 对 ratio 上界裁剪并 detach，再乘 A·logπ；它与 GRPO 的梯度路径不同。KL k3=exp(logπ_ref−logπ)−(logπ_ref−logπ)−1。
 
-## 3. 最小代码与数据契约
+## 3. 从手算到具体实现
 
-以下片段用于理解局部操作，需结合本章完整实验运行。未定义的变量由完整实验或模型训练上下文提供。
+配套源码：[post_training.py](../../examples/post_training.py)。下方 Python 片段展示局部计算，完整导入和可执行上下文见该文件。
+
+### 从策略梯度到 PPO
+
+对采样动作 a，policy gradient 使用 A·∇logπ(a|s)。旧策略采样后固定 logπ_old，当前策略通过 r=exp(logπ−logπ_old) 重加权。PPO surrogate=min(rA,clip(r,1−ε,1+ε)A)，取负做最小化。若 ε=.2，r=1.5,A=1，min(1.5,1.2)=1.2；r=.5,A=−1，min(−.5,−.8)=−.8。正负优势裁剪方向不同。
+
+GAE 从 TD residual δ_t=r_t+γV_{t+1}−V_t 逆序递推 A_t=δ_t+γλA_{t+1}。终止两步 rewards=[0,1]、values=[0,0]、γ=λ=1：A₁=1，A₀=0+1=1。return=old_value+A；截断但未终止时 bootstrap 不一定为0。critic 以实际 return 为目标，不直接输出词表概率。
+
+lab20 的 ppo_bandit_step 是最小真实 actor-critic：一状态两动作，16次 categorical rollout，正确动作 reward=1，其余0；old logp/value 固定，终止单步 GAE=reward−value；更新 actor 的 clip 目标与 critic 的 MSE。初始正确概率0.5，实验断言实际更新后概率上升。它是受控 bandit，不是文本 PPO/RLHF。
+
+### GRPO 与 CISPO 的数值和梯度路径
+
+每个 prompt 采 G 个候选。同组 reward [1,3] 的总体均值2、std1，优势约[−1,1]；[2,2] 优势0。扁平 N=B×G，优势 [N,1] 广播到 [N,R]。GRPO 用 clip surrogate；CISPO 教学路径将 ratio 上界裁剪后 detach，再乘 A·logπ，因此梯度经 logπ 而非 ratio。参考 KL 估计 exp(δ)−δ−1 在 δ=0 时为0。不同论文、版本的 KL、归约、裁剪参数应分别核对实际源码，不能把简化实现叫完整复现。
 
 ```python
-from examples.course_labs import grouped_advantages,policy_loss
-adv = grouped_advantages(torch.tensor([[1.,3.]])).flatten()
-old = torch.full((2,2),-1.)
-current = old.clone().requires_grad_()
-loss = policy_loss(current,old,old,adv,torch.ones_like(old),'grpo')
+advantages: torch.Tensor = grouped_advantages(torch.tensor([[1.,3.]])).flatten()
+old_log_probabilities: torch.Tensor = torch.full((2,2), -1.)
+current_log_probabilities: torch.Tensor = old_log_probabilities.clone().requires_grad_()
+loss: torch.Tensor = policy_loss(
+    current_log_probabilities, old_log_probabilities, old_log_probabilities,
+    advantages, torch.ones_like(old_log_probabilities), kind="grpo"
+)
 loss.backward()
 ```
+
+只在实际动作位置计算比值、KL 与 loss；先屏蔽非动作可避免 exp 溢出后乘0产生 NaN。真实 MiniMind 的 rollout/critic/old/reference/reward model 和完整 trainer 保留在 study/；按需用现有 run_stage 测试。
 
 ## 4. 真实源码定位
 
@@ -58,12 +74,14 @@ N=B·G；response logp/mask [N,R]；adv [N] 广播 [N,1]。old 采样策略固�
 python -m examples.course_labs --chapter 20
 ```
 
-完整实现：[examples/course_labs.py](../../examples/course_labs.py) 中的 `lab20`。它使用合成输入并通过数值/shape/行为断言验证局部原理，不代表真实训练质量或上游完整路径已经通过。
+完整实现：[examples/post_training.py](../../examples/post_training.py) 中的 `lab20`。它使用合成输入并通过数值/shape/行为断言验证局部原理，不代表真实训练质量或上游完整路径已经通过。
 
 lab20 验证 GAE、clip、GRPO/CISPO 梯度；run_stage ppo/grpo/cispo --mock-reward 用实际 trainer 验证链路（本地待执行），真实训练指定本地奖励模型。
 
 ## 7. 专家进阶与独立练习
 
 记录 reward 分布、KL、clip fraction、response length、entropy、advantage std；排查 reward hacking、非有限 ratio 与 old logp 对齐。
+
+**练习与答案。** 若同组所有奖励相同，GRPO 相对优势为0，KL 仍可能有梯度；不能声称 policy 一定不更新（还有其他损失）。若 current=old，ratio=1；若概率重算不等，先检查采样温度、mask 与 token 对齐。验收：手算 GAE、正负 clip、group advantage 和 CISPO detach，理解真实 actor/critic 更新与数学 logp 实验的区别。
 
 记录实验配置、实际结果、失败和限制；不要仅凭代码可运行判断算法正确性。真实 trainer 的本地验证见 [运行指南](../local-validation.md)。

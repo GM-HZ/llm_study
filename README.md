@@ -35,7 +35,7 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 |---|---|---|
 | 01 数据与 Tokenizer | 数据质量、配比、去重、分词、数据加载 | MiniMind 课程与注释版已编写 |
 | 02 模型架构 | Transformer、Dense/MoE/Hybrid、Attention、数学与张量 | MiniMind 课程与注释版已编写 |
-| 03 预训练 | 随机初始化、loss、梯度、优化器、训练配方 | MiniMind 24章与训练入口已编写；本地完整训练待验证 |
+| 03 预训练 | 随机初始化、loss、梯度、优化器、训练配方 | MiniMind 24章 V2 教学升级；本地课程与完整训练待验证 |
 | 04 后训练 | SFT、偏好对齐、RL、工具调用 | MiniMind 已提供源码、课程及本地验证入口 |
 | 05 评测与实验 | benchmark、消融、数据反馈、实验复现 | MiniMind 教学实验与 checkpoint 检查 |
 | 06 推理引擎 | Prefill/Decode、KV Cache、调度、GPU kernel | 已有 nano-vllm 教程 |
@@ -45,7 +45,7 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 
 | 模块 | 主题 | 说明 |
 |:----:|:----:|:----:|
-| [MiniMind](./minimind/) | 从零训练 LLM | 固定上游版本、24章课程、全 Python 注释镜像、独立实验与真实训练运行器；[本地验证指南](./minimind/docs/local-validation.md) |
+| [MiniMind](./minimind/) | 从零训练 LLM | 固定上游版本、24章 V2 课程、全 Python 注释镜像、按领域组织的数学/训练实验与原版训练运行器；[本地验证指南](./minimind/docs/local-validation.md) |
 | [nano-vllm](./nano-vllm/) | LLM 推理引擎 | 通过 ~1200 行代码的轻量级 vLLM 实现，深入理解 LLM 推理引擎的每一个核心概念 |
 
 ## 🚀 Nano-vLLM 学习教程

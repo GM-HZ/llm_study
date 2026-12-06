@@ -2,7 +2,7 @@
 
 状态：completed（合并前的独立教学示例历史实测，非原始 MiniMind 训练）。
 
-> 归档说明：历史结果对应 [初始实现 commit fcad08e](https://github.com/GM-HZ/llm_study/tree/fcad08eaf604965c95ec8c05f838ddba168c0c40/minimind)。下方原始命令、源码 blob SHA 和日志均保留，不代表本轮合并已通过测试。当前版本的第01章已迁入 [course_labs.py](../examples/course_labs.py)，测试迁入 [test_course_labs.py](../tests/test_course_labs.py)。请使用 `python -m examples.course_labs --chapter 1` 和 `python -m unittest discover -s tests -v` 重验。
+> 归档说明：历史结果对应 [初始实现 commit fcad08e](https://github.com/GM-HZ/llm_study/tree/fcad08eaf604965c95ec8c05f838ddba168c0c40/minimind)。下方原始命令、源码 blob SHA 和日志均保留，不代表本轮合并已通过测试。当前 V2 第01章实现位于 [fundamentals.py](../examples/fundamentals.py)，由 [course_labs.py](../examples/course_labs.py) 统一调用，测试迁入 [test_course_labs.py](../tests/test_course_labs.py)。请使用 `python -m examples.course_labs --chapter 1` 和 `python -m unittest discover -s tests -v` 重验。
 
 ## 研究问题
 

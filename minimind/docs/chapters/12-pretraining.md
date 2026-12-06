@@ -1,6 +1,6 @@
 # 第12章：参数初始化与 Next Token Prediction 预训练
 
-> 状态：课程正文、配套实验代码及验收条件已编写；本次新增运行路径待本地验证。代码来源是固定 MiniMind 上游的学习注释版与独立教学参考实现，二者不混淆。
+> V2：正文、数学参考与实验已升级，当前版本待本地运行验证。手算为理论预期；真实结果以命令输出为准。独立教学实现与固定 MiniMind 上游区分。
 
 ## 1. 问题与学习目标
 
@@ -12,16 +12,23 @@
 
 最大似然目标 L=−Σ_t log pθ(x_{t+1}|x_{≤t})/N_valid。均匀词表 V=6400 时参考 CE≈ln6400≈8.76；真实初始化不必均匀。Dense 预训练粗略算量 C≈6ND（这里 N 为参数、D 为 token 数，不同于 hidden D）。
 
-## 3. 最小代码与数据契约
+## 3. 从手算到具体实现
 
-以下片段用于理解局部操作，需结合本章完整实验运行。未定义的变量由完整实验或模型训练上下文提供。
+配套源码：[pretraining.py](../../examples/pretraining.py)。下方 Python 片段展示局部计算，完整导入和可执行上下文见该文件。
+
+### 最大似然与实际 token 预算
+
+因果模型把序列联合概率拆为 p(x₀,…,x_T)=p(x₀)∏p(x_t|x_<t)，对观测数据最大化 log likelihood，等价最小化负对数概率。训练中每个当前位置预测下一 ID，labels 不提前 shift。
+
+教学固定序列 [1,3,4,5,6,2] 重复2行；B=2,T=6，每步计算12个输入 token，10个 next-token 有效目标。24步共288输入 token、240监督目标；这是反复使用同样两条序列，不是240个独立文本。若均匀 V=16，CE≈ln16=2.772589；实际 TinyLM 的 tied embedding 初始化可能不是均匀输出，不能写固定初始 loss。
 
 ```python
-from examples.course_labs import train_tiny
-model,losses = train_tiny(24)
-print(losses[0],losses[-1])
-# 零预训练权重；固定合成数据，仅验证过拟合。
+model, training_losses = train_tiny(24)
+first_loss: float = training_losses[0]
+last_loss: float = training_losses[-1]
 ```
+
+train_tiny 从随机初始化创建真实教学 Transformer，执行 AdamW；lab12 报告实际 token 预算。真正的数据/权重流程可用现有 `tools.run_stage pretrain` 的小 JSONL，from_weight=none。独立语料评估见第24章；真实训练不为跑通一次就要求下载大规模数据。
 
 ## 4. 真实源码定位
 
@@ -40,12 +47,14 @@ print(losses[0],losses[-1])
 python -m examples.course_labs --chapter 12
 ```
 
-完整实现：[examples/course_labs.py](../../examples/course_labs.py) 中的 `lab12`。它使用合成输入并通过数值/shape/行为断言验证局部原理，不代表真实训练质量或上游完整路径已经通过。
+完整实现：[examples/pretraining.py](../../examples/pretraining.py) 中的 `lab12`。它使用合成输入并通过数值/shape/行为断言验证局部原理，不代表真实训练质量或上游完整路径已经通过。
 
 lab12 完整训练独立 TinyLM；真实 stage pretrain 用固定词表与合成 JSONL，从 none 权重开始生成 .pth。
 
 ## 7. 专家进阶与独立练习
 
 固定模型改 token 数、固定 token 改参数量；记录 loss、tokens/s、FLOPs、有效监督 token 与 wall time。
+
+**练习与答案。** B=4,T=128、1000个满 batch 且没有 padding，输入 token=512000，有效预测目标=508000。若同一序列重复，不能称全部为独立 token。验收：解释 likelihood 到 CE 的等价、初始化、训练 token 与学习能力的区别。
 
 记录实验配置、实际结果、失败和限制；不要仅凭代码可运行判断算法正确性。真实 trainer 的本地验证见 [运行指南](../local-validation.md)。

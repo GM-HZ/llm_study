@@ -38,11 +38,22 @@ python -m unittest discover -s tests -v
 ```
 
 - verify_annotations.py：全部22个 Python 文件的去注释文本和 AST 必须一致。
-- 第01–24章统一入口：各章输出 JSON，断言失败立即停止。按 `--chapter 1`、`--chapter 20` 等单独定位。
-- 第01章合并前 CPU 实测5项回归通过；原有5项断言测试已迁入统一测试文件，合并后的运行结果待本地重验。
+- 第01–24章 V2 统一入口：按六个知识领域直接导入；输出有限 JSON（allow_nan=False），断言失败立即停止。按 `--chapter 1`、`--chapter 20` 等单独定位。
+- 第01章旧版本 CPU 实测5项回归通过；V2 保留原断言并新增 CE、AdamW、GQA、RoPE、DPO、mask、蒸馏、工具等负例与数值检查，当前版本待本地重验。
 - tests：课程所有子测试、原有 tensor tests、命令生成/fixture schema 测试。课程实验不下载任何数据。
 
-## 2. 真实模型 smoke
+## 2. 固定 tokenizer / Dataset 与真实模型 smoke
+
+先确认真实本地 tokenizer 与 PretrainDataset/SFTDataset/DPODataset 的格式和标签（不训练模型；需 requirements-smoke.txt）：
+
+```bash
+python -m examples.tokenizer_dataset_smoke --source study
+python -m examples.tokenizer_dataset_smoke --source upstream
+```
+
+输出中英混合文本 ID 与 decode、预训练监督数、SFT 逐位置 token/next_label/监督状态、DPO chosen/rejected shift 与 mask。若固定上游的实际行为不满足断言，保留错误，不改原版来掩盖问题。
+
+然后验证真实模型：
 
 ```bash
 python -m examples.minimind_smoke --source upstream --device cpu
@@ -131,7 +142,7 @@ torchrun --standalone --nproc_per_node=2 train_pretrain.py --hidden_size 64 --nu
 
 ## 5. 当前验证状态与故障定位
 
-本轮已完成文件编写和注释文本对照；未运行新增 PyTorch 实验、AST verifier 或完整 MiniMind trainer。此前执行环境缺少相关模型依赖，且未完成 GPU 验证；本次只精简规范与设备支持说明，不宣称新增任何测试已通过。本地结果以实际命令为准。遇到异常不要跳过失败测试。
+本轮 V2 已完成课程代码/文档改写与仓库结构、符号、链接核对；执行容器无法访问 GitHub 远端，未运行 V2 Python 语法/严格类型检查、PyTorch 课程测试、AST verifier、真实 tokenizer/model smoke 或完整 trainer。本地结果以实际命令为准。验收见 [实验003](../experiments/003-course-v2.md)。遇到异常不要跳过失败测试。
 
 - ImportError：检查 Python、torch 与 transformers/datasets 版本；避免混入别的 model 包。
 - shape mismatch：核查 hidden、layers、Hq/Hkv、V 与 checkpoint；不要依赖 strict=False 静默加载。

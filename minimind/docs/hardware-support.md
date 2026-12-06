@@ -6,7 +6,7 @@
 
 | 路径 | 当前行为 |
 |---|---|
-| [examples/course_labs.py](../examples/course_labs.py) | 24章独立实验使用 CPU 合成小样本；不是跨设备实现 |
+| [examples/course_labs.py](../examples/course_labs.py) | 24章 V2 入口直接导入六个领域文件；使用 CPU 合成小样本，非跨设备实现 |
 | [examples/minimind_smoke.py](../examples/minimind_smoke.py) | 接受 --device，模型与 ID 迁移到指定设备；真实小型 dense/MoE、FP32 检查 |
 | [tools/run_stage.py](../tools/run_stage.py) | 默认 CPU，透传 --device 和 --dtype（当前仅 bfloat16/float16 选项）；不提供独立 rocm/auto backend selector |
 | [study/trainer/train_pretrain.py](../study/trainer/train_pretrain.py) | 默认 cuda 或 cpu；使用 cuda 专用 autocast/GradScaler；非 cuda 分支不启用 CUDA autocast |
@@ -31,7 +31,7 @@
 | 外部 SGLang、torch.compile、量化 kernel | 按实际功能另验 | 不默认承诺 | 按实际功能另验 | 按实际功能另验 |
 | 真实性能与完整训练复现 | 未测 | 未测 | 未测 | 未测 |
 
-第01章此前实测见 [实验001](../experiments/001-tensor-basics.md)。合并后的24章、AST verifier、真实模型 smoke、stage runner 与新设备路径尚未在本次验证；具体状态不得误写为通过。
+第01章此前实测见 [实验001](../experiments/001-tensor-basics.md)。V2 的24章、AST verifier、真实 tokenizer/Dataset/model smoke、stage runner 与新设备路径尚未在本次验证；具体状态不得误写为通过。
 
 ## 3. 本地环境确认与候选命令
 
