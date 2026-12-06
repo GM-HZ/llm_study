@@ -4,6 +4,8 @@
 
 ## 0. 环境与依赖
 
+先阅读 [设备支持矩阵](hardware-support.md) 与 [全局硬件规范](../../docs/standards/hardware-compatibility.md)。CPU、MPS、CUDA、ROCm 为兼容目标；本轮仅定义规范、核查入口，未实现统一设备适配。
+
 建议建立 Python 3.11 环境（上游 numpy 1.26.4 等固定依赖不一定支持最新 Python）。先按 [PyTorch 官方安装指引](https://pytorch.org/get-started/locally/) 选择 CPU/CUDA/ROCm 版本，不盲目安装不匹配的 CUDA wheel。
 
 ```bash
@@ -14,7 +16,7 @@ python -m venv .venv
 source .venv/bin/activate
 # Windows PowerShell: .venv\\Scripts\\Activate.ps1
 # 按本机硬件安装 torch，再检查
-python -c "import torch; print(torch.__version__, torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+python -c "import torch; print(torch.__version__, 'CUDA build:', torch.version.cuda, 'HIP build:', torch.version.hip); print('GPU API:', torch.cuda.is_available(), 'MPS:', torch.backends.mps.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'no cuda/HIP GPU')"
 ```
 
 仅课程实验依赖 torch。真实 smoke 与训练器额外依赖：
@@ -23,7 +25,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available()); pr
 python -m pip install -r requirements-smoke.txt
 ```
 
-如实际 RL/部署缺少依赖，按错误及 [上游完整 requirements](../study/requirements.txt) 安装对应包；完整依赖包括 Web/API、SGLang 外部服务等可选路径，不必一开始全部装。NVIDIA CUDA 与 AMD ROCm 的 torch 安装方式不同；Apple MPS 不由该原版 trainer 自动保证支持，先用 CPU。T4 使用 FP16，支持原生 BF16 的设备可使用 BF16；以 PyTorch 和实测为准。
+如实际 RL/部署缺少依赖，按错误及 [上游完整 requirements](../study/requirements.txt) 安装对应包；完整依赖包括 Web/API、SGLang 外部服务等可选路径，不必一开始全部装。NVIDIA CUDA 与 AMD ROCm 的 torch 构建/安装方式不同，但 HIP 构建仍使用 cuda:N 和 torch.cuda 接口，通过 torch.version.hip 确认 AMD 后端。Apple MPS 使用 mps，原版 trainer 含 CUDA AMP/NCCL 等逻辑，不保证 MPS 完整训练；先用 CPU，MPS 仅做明确候选 smoke。低精度按实际硬件、torch 版本和算子支持选择，记录 requested/actual dtype；不能将原版自动回退视为无影响。
 
 ## 1. 无外部权重的基础验证
 
@@ -45,11 +47,13 @@ python -m unittest discover -s tests -v
 ```bash
 python -m examples.minimind_smoke --source upstream --device cpu
 python -m examples.minimind_smoke --source study --device cpu
-# 有适配好的 GPU 后再执行：
+# Apple MPS 候选 FP32 验证，先确认 torch.backends.mps.is_available()
+python -m examples.minimind_smoke --source study --device mps
+# NVIDIA CUDA 或 AMD ROCm（HIP 构建）候选验证，分别确认实际 backend
 python -m examples.minimind_smoke --source study --device cuda:0
 ```
 
-两个源版本应在同设备/版本/seed 下保持一致的模型行为。脚本实际检查 dense forward、CE 标签对齐、有限梯度、AdamW 参数变化、因果 mask、KV cache 全量/增量 logits 等价、greedy 生成、state_dict 恢复以及 MoE router 梯度。配置 D=32,L=2,V=32；直接构造 ID，不用实际 tokenizer。GPU 路径为 FP32 smoke，不测 FP16/BF16 性能。
+两个源版本应在同设备/版本/seed 下保持一致的模型行为。脚本实际检查 dense forward、CE 标签对齐、有限梯度、AdamW 参数变化、因果 mask、KV cache 全量/增量 logits 等价、greedy 生成、state_dict 恢复以及 MoE router 梯度。配置 D=32,L=2,V=32；直接构造 ID，不用实际 tokenizer。GPU 路径为 FP32 smoke，不测 FP16/BF16 性能。以上 MPS/CUDA/ROCm 命令均未在本轮实测；若出现不支持的算子，记录错误，不启用静默 CPU fallback 宣称兼容。
 
 ## 3. 实际 trainer 的全流程小规模验证
 
@@ -89,7 +93,7 @@ Tokenizer 新训练结果放在 model_learn_tokenizer/，不会替换主线固�
 python -m tools.run_stage all --workspace runs/full-cpu --mock-reward
 ```
 
-GPU 示例（独立目录，选择硬件支持的 dtype）：
+CUDA/ROCm 候选 GPU 示例（分别使用对应 PyTorch 构建、独立目录，选择硬件支持的 dtype；MPS 完整 trainer 暂不推荐）：
 
 ```bash
 python -m tools.run_stage all --workspace runs/full-gpu --device cuda:0 --dtype bfloat16 --mock-reward
@@ -121,13 +125,13 @@ cd runs/ddp/trainer
 torchrun --standalone --nproc_per_node=2 train_pretrain.py --hidden_size 64 --num_hidden_layers 2 --use_moe 0 --epochs 1 --batch_size 2 --max_seq_len 96 --accumulation_steps 1 --num_workers 0 --from_weight none --data_path ../dataset/pretrain.jsonl --save_weight ddp_smoke --log_interval 1 --save_interval 1 --dtype float16
 ```
 
-验证 rank/local rank、各 rank 数据、参数/梯度同步、主进程写盘、global batch=4、实际 tokens/s 与显存。不要用两个GPU总显存当单卡容量。ROCm、SGLang、torch.compile、量化 kernel、NPU 均需独立实测。
+验证 rank/local rank、各 rank 数据、参数/梯度同步、主进程写盘、global batch=4、实际 tokens/s 与显存。不要用两个GPU总显存当单卡容量。ROCm 下相应通信后端、MPS、SGLang、torch.compile、量化 kernel、NPU 均需独立实测；NCCL 命令不能作为 CPU/MPS 支持的证据。
 
 真实语料训练按 [固定上游 README](https://github.com/jingyaogong/minimind/tree/96de8920ad12d888fb5c1c8ab4a42065f4c2ed98) 获取或自建合法数据集。先检查每阶段数据 schema、有效 token、模板、许可、数据版本和配比；按计算预算增大模型、序列、数据和 batch。记录真实环境、有效 tokens/s、GPU-hours、峰值显存、checkpoint、评测与失败。模型权重、语料、日志不入 Git。
 
 ## 5. 当前验证状态与故障定位
 
-本轮已完成文件编写和注释文本对照；未运行新增 PyTorch 实验、AST verifier 或完整 MiniMind trainer。当前工作环境缺少 transformers/datasets/tokenizers，且无 GPU；本地结果以实际命令为准。遇到异常不要跳过失败测试。
+本轮已完成文件编写和注释文本对照；未运行新增 PyTorch 实验、AST verifier 或完整 MiniMind trainer。此前执行环境缺少相关模型依赖，且未完成 GPU 验证；本次只升级规范与设备支持说明，不宣称新增任何测试已通过。本地结果以实际命令为准。遇到异常不要跳过失败测试。
 
 - ImportError：检查 Python、torch 与 transformers/datasets 版本；避免混入别的 model 包。
 - shape mismatch：核查 hidden、layers、Hq/Hkv、V 与 checkpoint；不要依赖 strict=False 静默加载。

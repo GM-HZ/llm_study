@@ -8,11 +8,13 @@
 - [study/](study/) 为全部22个 Python 文件（含2个空包初始化文件）的教学注释镜像，20个非空文件新增关键注释；原版仍在 [upstream/](upstream/)。
 - 24章课程全部使用统一的 examples/course_labs.py 入口（lab01–lab24），包含逐章可执行实验和不变量断言。第01章基础算子供后续章节复用。
 - 真实 MiniMind 小模型 smoke test；预训练、SFT、LoRA、DPO、PPO、GRPO、CISPO、Agent、蒸馏、评测与导出的隔离工作目录运行器。
-- 本次新增代码、真实 trainer、CUDA/ROCm/DDP 运行尚待本地验证，**不宣称已全部测试通过**。第01章合并前的历史实测仍见 [实验001](experiments/001-tensor-basics.md)。本次对照注释进行了逐文件去除注释文本一致性检查；AST 与实际执行由本地验证入口检查。
+- 本次新增代码、真实 trainer、MPS/CUDA/ROCm/DDP 运行尚待本地验证，**不宣称已全部测试通过**。第01章合并前的历史实测仍见 [实验001](experiments/001-tensor-basics.md)。本次对照注释进行了逐文件去除注释文本一致性检查；AST 与实际执行由本地验证入口检查。
+
+全局规范已升级为九项专项标准（见根 [AGENTS.md](../AGENTS.md)）；现有课程、源码和工具尚需逐步迁移至新的类型、数学、观测和学习验收要求。四种设备是长期兼容目标，不是已通过测试的结论。
 
 ## 从这里开始
 
-[本地完整验证指南](docs/local-validation.md) · [架构](docs/architecture.md) · [源码地图](docs/source-map.md) · [训练时序](docs/training-sequence.md) · [张量契约](docs/tensor-shapes.md) · [AGENTS.md](AGENTS.md)
+[本地完整验证指南](docs/local-validation.md) · [设备支持矩阵](docs/hardware-support.md) · [架构](docs/architecture.md) · [源码地图](docs/source-map.md) · [训练时序](docs/training-sequence.md) · [张量契约](docs/tensor-shapes.md) · [AGENTS.md](AGENTS.md)
 
 ```bash
 # 从 llm_study/minimind/ 运行，建议 Python 3.11，先按本机硬件安装 PyTorch
@@ -82,4 +84,4 @@ minimind/
   runs/                # 本地生成物，Git 忽略
 ```
 
-模型权重、语料、真实 GPU 训练结果不随仓库发布。实验记录必须注明硬件、依赖、代码 commit、输入数据、配置、命令、结果及限制。
+模型权重、语料、真实 GPU 训练结果不随仓库发布。CPU/MPS/CUDA/ROCm 的安装、后端探测、验证范围与状态参见设备支持矩阵。实验记录必须注明硬件、依赖、代码 commit、输入数据、配置、命令、结果及限制。

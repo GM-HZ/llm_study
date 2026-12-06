@@ -10,6 +10,16 @@
 - [文档与代码注释规范](./docs/standards/documentation-and-comments.md)：四级注释模板、架构与时序、Attention 张量计算示例、实验记录和验收清单。
 - [Python 类型与命名规范](./docs/standards/python-code-style.md)：强制类型契约、描述性命名、张量语义与静态检查验收。
 
+- [数学推导与参考实现](./docs/standards/mathematical-derivation.md)：公式、实际数据、梯度、张量与真实源码的对应；核心算法不得黑盒化。
+- [架构与代码设计](./docs/standards/architecture-and-design.md)：职责、配置、依赖、状态生命周期、重构与设计决策。
+- [调试与计算观测](./docs/standards/debugging-and-tracing.md)：分级 Trace、真实中间数值、梯度及性能诊断。
+- [学习方法与能力验收](./docs/standards/learning-methodology.md)：从理解、推导到实现、工程、研究的五级能力模型。
+- [研究与实验](./docs/standards/research-and-experiments.md)：对照实验、数据/模型版本、评测、指标与复现。
+- [测试与质量门禁](./docs/standards/testing-and-quality-gates.md)：静态、单元、集成、设备及交付证据。
+- [硬件与设备兼容](./docs/standards/hardware-compatibility.md)：CPU、Apple MPS、NVIDIA CUDA、AMD ROCm；设备、精度、内核和依赖契约。
+
+四种硬件是长期兼容目标，不代表现有每个模块已支持全部设备。具体状态见 [MiniMind 设备支持矩阵](./minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./nano-vllm/AGENTS.md)。质量门禁规范已定义，自动化 CI 与现有代码迁移须另行实施。
+
 ## 研究报告
 
 | 文档 | 内容 |
