@@ -24,3 +24,12 @@ Thumbs.db
 *.bin
 *.safetensors
 *.gguf
+
+# 独立第三方源码、本地报告、旧版克隆目录
+/books/*
+/projects/*
+!/books/README.md
+!/projects/README.md
+/clone_report.tsv
+/.clone-report.*
+/references/

@@ -1,5 +1,0 @@
-# 本地第三方 Git 仓库和运行报告不纳入 llm_study 版本控制。
-/books/
-/projects/
-/clone_report.tsv
-/.clone-report.*

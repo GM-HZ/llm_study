@@ -18,14 +18,26 @@
 - [测试与质量门禁](./docs/standards/testing-and-quality-gates.md)：静态、单元、集成、设备及交付证据。
 - [硬件与设备兼容](./docs/standards/hardware-compatibility.md)：CPU、Apple MPS、NVIDIA CUDA、AMD ROCm；设备、精度、内核和依赖契约。
 
-CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼容目标。支持与不支持的范围明确说明；不预建统一设备管理层。具体状态见 [MiniMind 设备支持矩阵](./minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./nano-vllm/AGENTS.md)。质量验收优先现有本地命令和必要测试；严格类型检查及自动化 CI 按实际需求逐步引入，不另建质量平台。
+CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼容目标。支持与不支持的范围明确说明；不预建统一设备管理层。具体状态见 [MiniMind 设备支持矩阵](./study/minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./study/nano-vllm/AGENTS.md)。质量验收优先现有本地命令和必要测试；严格类型检查及自动化 CI 按实际需求逐步引入，不另建质量平台。
+
+## 仓库目录
+
+| 目录 | 职责 |
+|---|---|
+| books/ | 中文优先书籍及配套实验源码，本地克隆 |
+| projects/ | 独立第三方实践仓库，本地克隆 |
+| study/ | 自主学习工程、注释镜像、课程、测试，纳入 Git |
+| scripts/ | 源码获取等必要辅助命令 |
+| docs/ | 全局规范、调研与学习资料 |
+
+原 MiniMind 与 nano-vLLM 已迁至 study/，保留内部结构。第三方源码独立于自主研究版本。旧版已克隆的源码可通过 `bash scripts/clone_llm_references.sh --migrate` 迁移；新旧项目目录冲突时不会覆盖。迁移前请备份未提交的学习改动、本地虚拟环境和运行产物。
 
 ## 开源参考源码（本地克隆）
 
-[六组中文优先教材 + 十组实践项目](./references/README.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
+[六组中文优先教材 + 十组实践项目](./docs/research/llm-reference-catalog.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
 
 ```bash
-bash references/clone_llm_references.sh
+bash scripts/clone_llm_references.sh
 ```
 
 ## 研究报告
@@ -53,8 +65,8 @@ bash references/clone_llm_references.sh
 
 | 模块 | 主题 | 说明 |
 |:----:|:----:|:----:|
-| [MiniMind](./minimind/) | 从零训练 LLM | 固定上游版本、24章 V2 课程、全 Python 注释镜像、按领域组织的数学/训练实验与原版训练运行器；[本地验证指南](./minimind/docs/local-validation.md) |
-| [nano-vllm](./nano-vllm/) | LLM 推理引擎 | 通过 ~1200 行代码的轻量级 vLLM 实现，深入理解 LLM 推理引擎的每一个核心概念 |
+| [MiniMind](./study/minimind/) | 从零训练 LLM | 固定上游版本、24章 V2 课程、全 Python 注释镜像、按领域组织的数学/训练实验与原版训练运行器；[本地验证指南](./study/minimind/docs/local-validation.md) |
+| [nano-vllm](./study/nano-vllm/) | LLM 推理引擎 | 通过 ~1200 行代码的轻量级 vLLM 实现，深入理解 LLM 推理引擎的每一个核心概念 |
 
 ## 🚀 Nano-vLLM 学习教程
 
@@ -63,22 +75,22 @@ bash references/clone_llm_references.sh
 ### 教程目录
 
 **基础篇**
-- [第1章：LLM 推理全景概览](./nano-vllm/docs/chapters/01-llm-inference-overview.md) — 推理引擎架构、三大挑战
-- [第2章：自回归生成原理](./nano-vllm/docs/chapters/02-autoregressive-generation.md) — 条件概率、Sequence 状态机
-- [第3章：Tokenizer 与采样策略](./nano-vllm/docs/chapters/03-tokenizer-and-sampling.md) — BPE 分词、Temperature、Gumbel-Max
-- [第4章：KV Cache 核心优化](./nano-vllm/docs/chapters/04-kv-cache.md) — KV 缓存原理、显存计算、GQA
+- [第1章：LLM 推理全景概览](./study/nano-vllm/docs/chapters/01-llm-inference-overview.md) — 推理引擎架构、三大挑战
+- [第2章：自回归生成原理](./study/nano-vllm/docs/chapters/02-autoregressive-generation.md) — 条件概率、Sequence 状态机
+- [第3章：Tokenizer 与采样策略](./study/nano-vllm/docs/chapters/03-tokenizer-and-sampling.md) — BPE 分词、Temperature、Gumbel-Max
+- [第4章：KV Cache 核心优化](./study/nano-vllm/docs/chapters/04-kv-cache.md) — KV 缓存原理、显存计算、GQA
 
 **进阶篇**
-- [第5章：Prefill 与 Decode 两阶段](./nano-vllm/docs/chapters/05-prefill-and-decode.md) — 计算密集 vs 内存密集
-- [第6章：PagedAttention 显存管理](./nano-vllm/docs/chapters/06-paged-attention.md) — 分页内存、Block 管理、Prefix Caching
-- [第7章：请求调度与 Continuous Batching](./nano-vllm/docs/chapters/07-scheduling.md) — 动态批处理、抢占机制
-- [第8章：FlashAttention 与 Triton Kernel](./nano-vllm/docs/chapters/08-flash-attention.md) — GPU 内存层次、Tiling 优化
+- [第5章：Prefill 与 Decode 两阶段](./study/nano-vllm/docs/chapters/05-prefill-and-decode.md) — 计算密集 vs 内存密集
+- [第6章：PagedAttention 显存管理](./study/nano-vllm/docs/chapters/06-paged-attention.md) — 分页内存、Block 管理、Prefix Caching
+- [第7章：请求调度与 Continuous Batching](./study/nano-vllm/docs/chapters/07-scheduling.md) — 动态批处理、抢占机制
+- [第8章：FlashAttention 与 Triton Kernel](./study/nano-vllm/docs/chapters/08-flash-attention.md) — GPU 内存层次、Tiling 优化
 
 **高级篇**
-- [第9章：CUDA Graph 加速](./nano-vllm/docs/chapters/09-cuda-graph.md) — Kernel Launch 开销、Graph 捕获与重放
-- [第10章：张量并行多 GPU 推理](./nano-vllm/docs/chapters/10-tensor-parallel.md) — Column/Row 并行、AllReduce
-- [第11章：模型架构与权重加载](./nano-vllm/docs/chapters/11-model-architecture.md) — Qwen3 结构、safetensors 加载
-- [第12章：性能调优与 Benchmark](./nano-vllm/docs/chapters/12-benchmark.md) — 吞吐量测量、参数调优实战
+- [第9章：CUDA Graph 加速](./study/nano-vllm/docs/chapters/09-cuda-graph.md) — Kernel Launch 开销、Graph 捕获与重放
+- [第10章：张量并行多 GPU 推理](./study/nano-vllm/docs/chapters/10-tensor-parallel.md) — Column/Row 并行、AllReduce
+- [第11章：模型架构与权重加载](./study/nano-vllm/docs/chapters/11-model-architecture.md) — Qwen3 结构、safetensors 加载
+- [第12章：性能调优与 Benchmark](./study/nano-vllm/docs/chapters/12-benchmark.md) — 吞吐量测量、参数调优实战
 
 ### 快速开始
 
@@ -90,7 +102,7 @@ pip install git+https://github.com/GeeeekExplorer/nano-vllm.git
 huggingface-cli download Qwen/Qwen3-0.6B --local-dir ~/huggingface/Qwen3-0.6B/
 
 # 运行示例
-python nano-vllm/example.py
+python study/nano-vllm/example.py
 ```
 
 ### 学习路线
@@ -107,4 +119,4 @@ python nano-vllm/example.py
 
 ## 📝 License
 
-本仓库中的教程内容采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 协议。nano-vllm 源码遵循其原始 [MIT License](./nano-vllm/LICENSE)。MiniMind 上游源码及 tokenizer 文件遵循其原始 [Apache-2.0 License](./minimind/upstream/LICENSE)，版本记录见 [UPSTREAM.md](./minimind/UPSTREAM.md)。
+本仓库中的教程内容采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 协议。nano-vllm 源码遵循其原始 [MIT License](./study/nano-vllm/LICENSE)。MiniMind 上游源码及 tokenizer 文件遵循其原始 [Apache-2.0 License](./study/minimind/upstream/LICENSE)，版本记录见 [UPSTREAM.md](./study/minimind/UPSTREAM.md)。
