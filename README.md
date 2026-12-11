@@ -20,6 +20,14 @@
 
 CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼容目标。支持与不支持的范围明确说明；不预建统一设备管理层。具体状态见 [MiniMind 设备支持矩阵](./minimind/docs/hardware-support.md) 和 [nano-vLLM 模块约束](./nano-vllm/AGENTS.md)。质量验收优先现有本地命令和必要测试；严格类型检查及自动化 CI 按实际需求逐步引入，不另建质量平台。
 
+## 开源参考源码（本地克隆）
+
+[六组中文优先教材 + 十组实践项目](./references/README.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
+
+```bash
+bash references/clone_llm_references.sh
+```
+
 ## 研究报告
 
 | 文档 | 内容 |
