@@ -7,6 +7,7 @@ dist/
 build/
 venv/
 .venv/
+.ipynb_checkpoints/
 *.egg
 
 # IDE

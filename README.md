@@ -32,6 +32,32 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 
 原 MiniMind 与 nano-vLLM 已迁至 study/，保留内部结构。第三方源码独立于自主研究版本。旧版已克隆的源码可通过 `bash scripts/clone_llm_references.sh --migrate` 迁移；新旧项目目录冲突时不会覆盖。迁移前请备份未提交的学习改动、本地虚拟环境和运行产物。
 
+## 根目录环境与 JupyterLab
+
+在仓库根目录运行以下命令。uv 默认选择 Python 3.11，按 `uv.lock` 将 JupyterLab、Python 内核、NumPy、Matplotlib 和 PyTorch 安装到根目录的 `.venv/`。这是书籍 Notebook 和基础 CPU 实验的公共环境。Linux 和 Windows 的 PyTorch 来自官方 CPU 索引，macOS 使用 PyPI wheel。
+
+```bash
+uv sync --locked
+uv run --locked jupyter lab --no-browser --ip=127.0.0.1
+```
+
+用浏览器打开终端打印的本地 URL，在 JupyterLab 左侧进入 `books/`，打开 `.ipynb` 后选择 **Python 3 (ipykernel)**。首次运行书籍代码前先查看单元内容。服务在当前终端前台运行，按 Ctrl+C 可停止。
+
+项目可以保留自己的工作目录，并直接用根环境的 Python。例如从仓库根目录运行 MiniMind 的第 1 章：
+
+```bash
+(cd study/minimind && ../../.venv/bin/python -m examples.course_labs --chapter 1)
+```
+
+需要专用依赖、CUDA 构建或上游锁文件时，按项目说明使用独立的虚拟环境。若该项目的 Notebook 也要在根目录 JupyterLab 中运行，先在项目环境中安装 `ipykernel`，再用项目的 Python 注册一个具名内核。下面的命令在仓库根目录运行，请按实际项目替换路径和名称。
+
+```bash
+projects/01_minimind/.venv/bin/python -m ipykernel install \
+  --prefix "$PWD/.venv" --name minimind-project --display-name "MiniMind (project)"
+```
+
+注册后，在 Notebook 的 Kernel 菜单选择对应内核。若项目虚拟环境被移动或重建到其他路径，需要重新注册。
+
 ## 开源参考源码（本地克隆）
 
 [六组中文优先教材 + 十组实践项目](./docs/research/llm-reference-catalog.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
