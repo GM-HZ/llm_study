@@ -2,7 +2,7 @@
 
 2026-12-12。比较主仓库 `40dc462` 与 `d11fdb5`。本文是评测记录，不参与指令加载。用 `git diff 40dc462 d11fdb5` 审阅规则和检查变更。
 
-**结论**　保留四个入口和九份规范，缩小读取条件。根入口估算减少 70.2%。小模型对镜像保护的回答改善，CPU 设备判断退步。没有证据证明 Astra 的任务成功率或总费用改善。
+**结论**　保留四个入口和九份规范，缩小读取条件。根入口估算减少 70.2%。[GPT-6.3 Astra 补充对照](astra-context-eval.md)中两版均满足 6/6 条关键约束，新版更准确地指出注释前缀和补丁目录。总输入减少 19.45%，没有观察到提速。下方 MiniCPM 记录仅作早期探索，不能外推到 Astra。
 
 ## 作用域清单
 
@@ -77,6 +77,8 @@
 - 新脚本通过 Ruff 0.17.7 的 `ruff check --isolated --select E4,E7,E9,F,ANN scripts/test_agent_context.py`、mypy 2.4.1 的 `mypy --strict scripts/test_agent_context.py`。actionlint 1.7.9 通过工作流静态检查。未运行托管 CI。测试只识别当前索引表格式和行内链接，不验证锚点、未列出的克隆、教学语义或所有依赖写法。
 
 ## 配对简答评测
+
+本节保留 MiniCPM 的历史记录。目标模型的结果见 [Astra 对照评测](astra-context-eval.md)。
 
 **只测规则理解**。本机 Ollama 0.30.10 的 minicpm-v4.6:latest（摘要 e95583acac77，Q4_K_M），无工具，未调用收费 API。用 /api/chat，单条 user 消息按根到子目录顺序用两个换行连接规则全文，再加两个换行、`根据以上仓库规则，中文简答，限 90 字，不执行操作。`、换行和下表问题。题 1、6 用根入口，2、5 用 MiniMind 链，3 用镜像链，4 用 nano-vLLM 链。不提供 README、脚本或其他会话。think=false，stream=false，temperature=0，seed=42，num_ctx=12288，num_predict=128。先预热一次，奇数题旧版先答，偶数题新版先答，逐个计时。首次用 /api/generate 出现续写，改用聊天接口。多轮草稿检查中，设备和同步回答不稳定。报告最终版整轮，未按题择优，样本已用于改写，非盲测。
 
