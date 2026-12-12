@@ -1,0 +1,84 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0eaa68cdd46939be021fb0155e51e5145f4bb267
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# EasyRL · 中文学习入口
++
++固定上游版本 `e40ddcf777d46a37b67f7cd0dec26c9b5f3d4494`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[DQN Notebook](notebooks/DQN.ipynb)
++
++本次注释范围：[`notebooks/DQN.ipynb`](notebooks/DQN.ipynb)。
++
++## 调用链
++
++```text
++环境转移 → ReplayBuffer → policy_net 对所选动作估值 → target_net 构造目标 → 更新
++```
++
++## 找到可以验证的中间量
++
++取相同的奖励和下一状态，给 done 分别设 0 和 1，比较目标值；观察对应 cell 的 detach。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/notebooks/DQN.ipynb b/notebooks/DQN.ipynb
+index 17511309ea0c8f0399295ea3cb9809b141bb0290..90df6c30a0545410bb05c89c67d2d19fe87ba544 100644
+--- a/notebooks/DQN.ipynb
++++ b/notebooks/DQN.ipynb
+@@ -29,6 +29,7 @@
+    "source": [
+     "import torch.nn as nn\n",
+     "import torch.nn.functional as F\n",
++    "# STUDY: Q 网络将 [B,state_dim] 映射为 [B,num_actions]，每列是对应动作的 Q 估计。\n",
+     "class MLP(nn.Module):\n",
+     "    def __init__(self, n_states,n_actions,hidden_dim=128):\n",
+     "        \"\"\" 初始化q网络，为全连接网络\n",
+@@ -62,6 +63,7 @@
+    "source": [
+     "from collections import deque\n",
+     "import random\n",
++    "# STUDY: 保存 (s,a,r,s_next,done) 转移，更新时取样以降低连续环境步之间的相关性。\n",
+     "class ReplayBuffer(object):\n",
+     "    def __init__(self, capacity: int) -> None:\n",
+     "        self.capacity = capacity\n",
+@@ -137,6 +139,7 @@
+     "import torch.optim as optim\n",
+     "import math\n",
+     "import numpy as np\n",
++    "# STUDY: 策略网络参与优化，目标网络延迟同步，提供较稳定的 Bellman 回归目标。\n",
+     "class DQN:\n",
+     "    def __init__(self,model,memory,cfg):\n",
+     "\n",
+@@ -181,6 +184,7 @@
+     "        q_values = self.policy_net(state)\n",
+     "        action = q_values.max(1)[1].item() # choose action corresponding to the maximum q value\n",
+     "        return action\n",
++    "    # STUDY: 从缓冲区取一批转移，预测当前所选动作，构造固定目标后反向传播。\n",
+     "    def update(self):\n",
+     "        if len(self.memory) < self.batch_size: # 当经验回放中不满足一个批量时，不更新策略\n",
+     "            return\n",
+@@ -193,9 +197,12 @@
+     "        reward_batch = torch.tensor(reward_batch, device=self.device, dtype=torch.float)  \n",
+     "        next_state_batch = torch.tensor(np.array(next_state_batch), device=self.device, dtype=torch.float)\n",
+     "        done_batch = torch.tensor(np.float32(done_batch), device=self.device)\n",
++    "        # STUDY: 按动作 id 沿动作轴 gather，[B,A] → [B,1]，只有各样本选中动作获得直接回归梯度。\n",
+     "        q_values = self.policy_net(state_batch).gather(dim=1, index=action_batch) # 计算当前状态(s_t,a)对应的Q(s_t, a)\n",
++    "        # STUDY: 取下一状态的最大 Q，detach 使回归目标不参与反向。\n",
+     "        next_q_values = self.target_net(next_state_batch).max(1)[0].detach() # 计算下一时刻的状态(s_t_,a)对应的Q值\n",
+     "        # 计算期望的Q值，对于终止状态，此时done_batch[0]=1, 对应的expected_q_value等于reward\n",
++    "        # STUDY: y = r + γ(1-done)max Q_target；终止样本只保留即时奖励。\n",
+     "        expected_q_values = reward_batch + self.gamma * next_q_values * (1-done_batch)\n",
+     "        loss = nn.MSELoss()(q_values, expected_q_values.unsqueeze(1))  # 计算均方根损失\n",
+     "        # 优化更新模型\n",
+@@ -241,6 +248,7 @@
+     "            if done:\n",
+     "                break\n",
+     "        if (i_ep + 1) % cfg['target_update'] == 0:  # 智能体目标网络更新\n",
++    "            # STUDY: 按训练循环条件复制策略网络权重，此处不会重新构建目标对象。\n",
+     "            agent.target_net.load_state_dict(agent.policy_net.state_dict())\n",
+     "        steps.append(ep_step)\n",
+     "        rewards.append(ep_reward)\n",

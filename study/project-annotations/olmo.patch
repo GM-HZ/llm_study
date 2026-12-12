@@ -1,0 +1,76 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ddeda79014a7bfc7b8eb427fc866ab8c5dbf558
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# OLMo 训练循环 · 中文学习入口
++
++固定上游版本 `090253dac6688f2532509daa7aa2eb5fae50e956`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[Trainer](olmo/train.py) 与 [训练入口](scripts/train.py)
++
++本次注释范围：[`olmo/train.py`](olmo/train.py)。
++
++## 调用链
++
++```text
++数据 batch → micro-batch → token CE/z-loss → backward → 梯度规约与更新 → checkpoint
++```
++
++## 找到可以验证的中间量
++
++拆两个不同长度的 micro-batch，沿代码标注归一化分母、累积位置与跨 rank 指标归约。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/olmo/train.py b/olmo/train.py
+index a4f9919c84da5ff9f2b26bd21bb4593976883554..9223e3436f20685037ec54ca83a9b10ca8a4c0ed 100644
+--- a/olmo/train.py
++++ b/olmo/train.py
+@@ -1,3 +1,4 @@
++# STUDY: OLMo 训练循环。Trainer 管理训练/验证状态，从 micro-batch 反向传播到指标归约与 checkpoint。
+ from __future__ import annotations
+ 
+ import cProfile
+@@ -121,6 +122,7 @@ class LRMonitor:
+         return {f"optim/learning_rate_group{idx}": lr for idx, lr in enumerate(lrs)}
+ 
+ 
++# STUDY: 计算语言模型交叉熵和可选 z-loss；归约形式由调用方指定。
+ def cross_entropy_loss(
+     logits,
+     labels,
+@@ -206,6 +208,7 @@ except ImportError:
+ 
+ 
+ @dataclass
++# STUDY: 持有模型、优化器和训练进度。恢复 checkpoint 时应一并考虑 loader 的数据位置。
+ class Trainer:
+     cfg: TrainConfig
+     model: OLMo
+@@ -756,6 +759,7 @@ class Trainer:
+                 z_loss = z_loss.view(batch["input_ids"].shape[0], -1)
+         return ce_loss, z_loss, logits
+ 
++    # STUDY: 先对当前 token loss 求和，再除以整批 token 数；分母在同一批的所有 micro-batch 中保持相同。
+     def train_micro_batch(
+         self, micro_batch: Dict[str, Any], batch_size_in_tokens: int
+     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+@@ -782,6 +786,7 @@ class Trainer:
+     def train_batch(self, batch: Dict[str, Any]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+         # Split into micro-batches.
+         micro_batches = self.split_batch(batch)
++        # STUDY: 这里按本地完整输入张量计数，分母包含被 loss 忽略的元素所占位置。
+         batch_size_in_tokens = batch["input_ids"].numel()
+ 
+         # In case this helps with memory utilization.
+@@ -829,6 +834,7 @@ class Trainer:
+ 
+         return ce_batch_loss, z_batch_loss
+ 
++    # STUDY: 清理梯度、搬运输入、累积前后向。开启指标归约时用 dist.reduce 将各 rank 损失汇总到 rank 0。
+     def train_step(self, batch: Dict[str, Any], reduce_global_loss: bool = True) -> Dict[str, float]:
+         metrics: Dict[str, float] = {}
+ 

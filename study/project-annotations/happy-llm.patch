@@ -1,0 +1,93 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..291922afb37edc8e0e12a27ec70a475792aa7454
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# Happy-LLM · 中文学习入口
++
++固定上游版本 `1e0b3a1e6f8936b8ba4bbd0673e8e2227d196c96`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++第 2 章 [Transformer](docs/chapter2/code/transformer.py) 与第 5 章 [数据集](docs/chapter5/code/dataset.py)
++
++本次注释范围：[`docs/chapter2/code/transformer.py`](docs/chapter2/code/transformer.py)、[`docs/chapter5/code/dataset.py`](docs/chapter5/code/dataset.py)。
++
++## 调用链
++
++```text
++源文本 → encoder → 交叉注意力 → decoder；预训练/SFT JSONL → tokenizer → 位移标签与 loss mask
++```
++
++## 找到可以验证的中间量
++
++用等长源/目标各取 3 个 token，手算 cross-attention 得分的查询轴与键轴。再读 Q/K/V 的 view，定位本例为何要求等长。用两条不同长度的训练样本对照 loss mask。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/docs/chapter2/code/transformer.py b/docs/chapter2/code/transformer.py
+index ea1904e4caa09bfcea4175a8871ef67994743678..11cb55a680ca4813a8e98e9e2be0f893cdf0f788 100644
+--- a/docs/chapter2/code/transformer.py
++++ b/docs/chapter2/code/transformer.py
+@@ -1,3 +1,4 @@
++# STUDY: 第 2 章编码器—解码器教学实现。编码器表征源序列，解码器组合因果自注意力和对编码输出的交叉注意力。
+ import torch
+ import math
+ from torch import nn
+@@ -18,6 +19,7 @@ class ModelArgs:
+ 
+     
+ 
++# STUDY: 交叉注意力中 Q 来自目标侧、K/V 来自源侧。本实现把三者按同一个 seqlen 重塑，示例要求源序列和目标序列等长。
+ class MultiHeadAttention(nn.Module):
+ 
+     def __init__(self, args: ModelArgs, is_causal=False):
+@@ -52,6 +54,7 @@ class MultiHeadAttention(nn.Module):
+             # 注册为模型的缓冲区
+             self.register_buffer("mask", mask)
+ 
++    # STUDY: 投影后拆成 H 个头，沿每头维度收缩 Q/K，softmax 在键序列上归一化，再组合多头输出。
+     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+ 
+         # 获取批次大小和序列长度，[batch_size, seq_len, dim]
+@@ -80,6 +83,7 @@ class MultiHeadAttention(nn.Module):
+             # 这里截取到序列长度，因为有些序列可能比 max_seq_len 短
+             scores = scores + self.mask[:, :, :seqlen, :seqlen]
+         # 计算 softmax，维度为 (B, nh, T, T)
++        # STUDY: 先转 FP32 在键轴做 softmax，随后恢复 Q 的 dtype 与 V 相乘。因果掩码由前一步在 score 上加入。
+         scores = F.softmax(scores.float(), dim=-1).type_as(xq)
+         # 做 Dropout
+         scores = self.attn_dropout(scores)
+@@ -164,6 +168,7 @@ class Encoder(nn.Module):
+             x = layer(x)
+         return self.norm(x)
+     
++# STUDY: 按目标自注意力、编码器—解码器注意力、前馈的顺序处理，逐段结合残差和归一化。
+ class DecoderLayer(nn.Module):
+     '''Decoder 层'''
+     def __init__(self, args):
+diff --git a/docs/chapter5/code/dataset.py b/docs/chapter5/code/dataset.py
+index 0694b7a5192de2cb53b63eed2eb9166f75b4d4f4..92d1308046ca316cf0a0ddadf2153e002811da31 100644
+--- a/docs/chapter5/code/dataset.py
++++ b/docs/chapter5/code/dataset.py
+@@ -1,3 +1,4 @@
++# STUDY: 第 5 章预训练与 SFT 的 Dataset，将原始文本或对话变成训练循环可读取的定长张量。
+ import json
+ import random
+ import re
+@@ -7,6 +8,7 @@ from torch.utils.data import Dataset, DataLoader
+ import torch
+ import os
+     
++# STUDY: 输出移位输入、目标及有效位置 mask。tokenizer 的特殊 id 与训练配置的约定要一致。
+ class PretrainDataset(Dataset):
+     def __init__(self, data_path, tokenizer, max_length=512):
+         super().__init__()
+@@ -45,6 +47,7 @@ class PretrainDataset(Dataset):
+         loss_mask = np.array(loss_mask[1:]).astype(np.int64)
+         return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(loss_mask)
+     
++# STUDY: 使用对话模板构造输入，将回答区域转换成训练掩码。读取单样本时同时产出对齐后的标签。
+ class SFTDataset(Dataset):
+     def __init__(self, data_path, tokenizer, max_length=512):
+         super().__init__()

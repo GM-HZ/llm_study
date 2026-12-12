@@ -1,0 +1,133 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..28402bf828e0175a5958364e47a3b3c0e99c4523
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# 《Build a Reasoning Model (From Scratch)》配套 · 中文学习入口
++
++固定上游版本 `4a43236459670b92989a5771a9ca31c506ab0c9c`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++第 2 章 [Notebook](ch02/01_main-chapter-code/ch02_main.ipynb) 与 [Qwen3](reasoning_from_scratch/qwen3.py)
++
++本次注释范围：[`ch02/01_main-chapter-code/ch02_main.ipynb`](ch02/01_main-chapter-code/ch02_main.ipynb)、[`reasoning_from_scratch/qwen3.py`](reasoning_from_scratch/qwen3.py)。
++
++## 调用链
++
++```text
++Q/K RoPE → 逐层 KV cache → GQA → logits → 流式 token
++```
++
++## 找到可以验证的中间量
++
++固定输入对照缓存与逐次重算的末 token logits，从缓存序列轴定位偏差。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/ch02/01_main-chapter-code/ch02_main.ipynb b/ch02/01_main-chapter-code/ch02_main.ipynb
+index 0f4ac122f21454011b29899ebe5eb55db137edac..9784e290a8ac1e936df6edc5577c88941f0bf426 100644
+--- a/ch02/01_main-chapter-code/ch02_main.ipynb
++++ b/ch02/01_main-chapter-code/ch02_main.ipynb
+@@ -933,6 +933,7 @@
+    "outputs": [],
+    "source": [
+     "@torch.inference_mode()\n",
++    "# STUDY: 逐 token 产出结果。简易路径每轮重新前向当前上下文。\n",
+     "def generate_text_basic_stream(\n",
+     "    model,\n",
+     "    token_ids,\n",
+@@ -1243,6 +1244,7 @@
+     "from reasoning_from_scratch.qwen3 import KVCache\n",
+     "\n",
+     "@torch.inference_mode()\n",
++    "# STUDY: 先对完整 prompt 预填充缓存，随后每轮只输入新 token。缓存不能跨独立序列共享。\n",
+     "def generate_text_basic_stream_cache(\n",
+     "    model,\n",
+     "    token_ids,\n",
+diff --git a/reasoning_from_scratch/qwen3.py b/reasoning_from_scratch/qwen3.py
+index 1132876e11a13f4e3dc2b1e9abd8d43a323803d9..aaefc036909d94b6b8a4375fbeab6ba890fd0f32 100644
+--- a/reasoning_from_scratch/qwen3.py
++++ b/reasoning_from_scratch/qwen3.py
+@@ -1,3 +1,4 @@
++# STUDY: Qwen3 教学解码器和推理组件。第 2 章 Notebook 用它观察从提示到 completion 的过程，后续推理策略复用相同生成约定。
+ # Copyright (c) Sebastian Raschka under Apache License 2.0 (see LICENSE.txt)
+ # Source for "Build a Reasoning Model (From Scratch)": https://mng.bz/lZ5B
+ # Code repository: https://github.com/rasbt/reasoning-from-scratch
+@@ -27,6 +28,7 @@ QWEN_CONFIG_06_B = {
+ }
+ 
+ 
++# STUDY: 输入 [B,T] token，输出 [B,T,V] logits。外部 cache 按层存储 K/V；模型另持当前绝对位置，复用模型开始新序列时要重置两端状态。
+ class Qwen3Model(nn.Module):
+     def __init__(self, cfg):
+         super().__init__()
+@@ -55,6 +57,7 @@ class Qwen3Model(nn.Module):
+         self.cfg = cfg
+         self.current_pos = 0  # Track current position in KV cache
+ 
++    # STUDY: 有 cache 时检查新绝对长度是否超出 context_length，并用绝对位置为当前查询选择 mask 行。
+     def forward(self, in_idx, cache=None):
+         # Forward pass
+         tok_embeds = self.tok_emb(in_idx)
+@@ -87,6 +90,7 @@ class Qwen3Model(nn.Module):
+         # These extra dimensions let PyTorch broadcast the same mask
+         # across all batches and attention heads when applying it to
+         # attn_scores of shape (batch, num_heads, num_tokens, total_key_tokens).
++        # STUDY: mask 形状 [1,1,T,S+T]，S 是已缓存 token 数。True 为未来键位置，广播到 B 和 Hq。
+         mask = mask[None, None, :, :]  # broadcast mask
+ 
+         for i, block in enumerate(self.trf_blocks):
+@@ -150,6 +154,7 @@ class FeedForward(nn.Module):
+         return self.fc3(x)
+ 
+ 
++# STUDY: Hq 个查询头共享 Hkv 组 key/value，group_size=Hq/Hkv。先生成当前 K/V，再按时间轴拼接历史；缓存保持 Hkv。
+ class GroupedQueryAttention(nn.Module):
+     def __init__(
+         self, d_in, num_heads, num_kv_groups, head_dim=None, qk_norm=False, dtype=None
+@@ -189,6 +194,7 @@ class GroupedQueryAttention(nn.Module):
+         values = self.W_value(x)   # (b, num_tokens, num_kv_groups * head_dim)
+ 
+         # Reshape to heads / kv-groups
++        # STUDY: 布局由 [B,T,Hq×Dh] 变成 [B,Hq,T,Dh]，K/V 类似但用 Hkv，最后一维仍是一头的特征。
+         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
+         keys_new = keys.view(b, num_tokens, self.num_kv_groups, self.head_dim).transpose(1, 2)
+         values_new = values.view(b, num_tokens, self.num_kv_groups, self.head_dim).transpose(1, 2)
+@@ -205,6 +211,7 @@ class GroupedQueryAttention(nn.Module):
+ 
+         if cache is not None:
+             prev_k, prev_v = cache
++            # STUDY: 拼接在序列轴，产生包含过去和本轮的新张量；缓存暂不展开到查询头数。
+             keys = torch.cat([prev_k, keys_new], dim=2)
+             values = torch.cat([prev_v, values_new], dim=2)
+         else:
+@@ -213,10 +220,12 @@ class GroupedQueryAttention(nn.Module):
+         next_cache = (keys, values)
+ 
+         # Expand K and V to match number of heads
++        # STUDY: 显式复制 KV 组到 Hq，简化教学矩阵乘，同时增加此处的临时内存。
+         keys = keys.repeat_interleave(self.group_size, dim=1)
+         values = values.repeat_interleave(self.group_size, dim=1)
+ 
+         # Attention
++        # STUDY: 收缩 Dh 得到 [B,Hq,T,S+T]。按 Dh 的平方根缩放，在最后一轴做 softmax 后对 value 加权。
+         attn_scores = queries @ keys.transpose(2, 3)
+         attn_scores = attn_scores.masked_fill(mask, -torch.inf)
+         attn_weights = torch.softmax(attn_scores / self.head_dim**0.5, dim=-1)
+@@ -299,6 +308,7 @@ def compute_rope_params(head_dim, theta_base=10_000, context_length=4096, dtype=
+     return cos, sin
+ 
+ 
++# STUDY: 沿绝对位置切 cos/sin，广播到 batch 和头轴；Q 与 K 的特征维做成对旋转，V 不参与。
+ def apply_rope(x, cos, sin, offset=0):
+     # x: (batch_size, num_heads, seq_len, head_dim)
+     batch_size, num_heads, seq_len, head_dim = x.shape
+@@ -419,6 +429,7 @@ class Qwen3Tokenizer:
+         return s
+ 
+ 
++# STUDY: 按层存储 K/V 元组，生命周期由生成循环管理。缓存长度和模型的位置计数必须同步。
+ class KVCache:
+     def __init__(self, n_layers):
+         self.cache = [None] * n_layers

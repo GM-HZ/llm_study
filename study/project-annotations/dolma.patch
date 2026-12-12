@@ -1,0 +1,68 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8919245b725f08340bb7e0ca5a445b921b268d0f
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# Dolma 文本去重 · 中文学习入口
++
++固定上游版本 `669f534823b08d266a8fff01f8a1c916a5a56576`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[去重 CLI](python/dolma/cli/deduper.py)
++
++本次注释范围：[`python/dolma/cli/deduper.py`](python/dolma/cli/deduper.py)。
++
++## 调用链
++
++```text
++输入语料路径和去重单元 → Bloom filter 配置 → 后端去重
++```
++
++## 找到可以验证的中间量
++
++用两段相同文档和一段共享 n-gram 的文档写出期望保留策略，并区分 Bloom filter 命中与确定重复。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/python/dolma/cli/deduper.py b/python/dolma/cli/deduper.py
+index de6a43d5526df3c39f258f78019d04a6c15f9908..704b58e8bcd9af0712305e3b3e194a9b9ee91710 100644
+--- a/python/dolma/cli/deduper.py
++++ b/python/dolma/cli/deduper.py
+@@ -1,3 +1,4 @@
++# STUDY: Dolma 去重入口，将数据路径、去重单元与 Bloom filter 配置交给底层去重程序。
+ import fnmatch
+ import os
+ from contextlib import ExitStack
+@@ -22,6 +23,7 @@ from dolma.core.paths import glob_path, is_local
+ 
+ 
+ @dataclass
++# STUDY: n-gram 设置影响段落近重复判断，窗口和阈值共同决定何时标记为重复。
+ class NgramDedupeConfig:
+     ngram_length: int = field(default=0, help="Number of Uniseg segmented words per ngram")
+     stride: int = field(
+@@ -55,6 +57,7 @@ class DocumentDedupeConfig:
+ 
+ 
+ @dataclass
++# STUDY: 容量和误判率决定内存需求。Bloom filter 命中意味着可能已见。
+ class BloomFilterConfig:
+     file: str = field(help="Path where to read/write the bloom filter file to/from. Required.")
+     size_in_bytes: int = field(
+@@ -135,6 +138,7 @@ class DeduperConfig:
+     )
+ 
+ 
++# STUDY: 解析并传递配置，真正的数据扫描和索引更新发生在底层运行器中。
+ class DeduperCli(BaseCli):
+     CONFIG = DeduperConfig
+     DESCRIPTION = "Deduplicate documents or paragraphs using a bloom filter."
+@@ -172,6 +176,7 @@ class DeduperCli(BaseCli):
+             ):
+                 cfg = om.to_container(parsed_config.dedupe.documents)
+                 assert isinstance(cfg, dict), "Expected dedupe.documents to be a dict"
++                # STUDY: 文档配置优先。若没有配置文档级键，则尝试段落属性；两者都缺失会报告配置错误。
+                 dedupe_dict_config["documents"] = cfg
+                 try_name = try_name or cfg["attribute_name"]
+             elif not om.is_missing(parsed_config.dedupe.paragraphs, "attribute_name"):

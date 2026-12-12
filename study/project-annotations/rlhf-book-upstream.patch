@@ -1,0 +1,101 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed9acc9fb4f4be7a45d36981892f78ad54a575bf
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# RLHF Book 配套源码 · 中文学习入口
++
++固定上游版本 `5748db338e28c6ef674a4b6cc2077890bc681d8d`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[离线偏好损失](code/direct_alignment/loss.py) 与 [在线策略梯度损失](code/policy_gradients/loss.py)
++
++本次注释范围：[`code/direct_alignment/loss.py`](code/direct_alignment/loss.py)、[`code/policy_gradients/loss.py`](code/policy_gradients/loss.py)。
++
++## 调用链
++
++```text
++labels 位移 → 逐 token log-prob → 序列 margin 或 rollout ratio → masked loss
++```
++
++## 找到可以验证的中间量
++
++构造一个含 padding 的 chosen/rejected 对，检查每种归约的分母。再对照 GRPO 中旧策略、参考策略和当前策略各自出现在哪里。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/code/direct_alignment/loss.py b/code/direct_alignment/loss.py
+index 4de9e7617cd290d903c8acbe8f7a9c12686f60cf..fe28e30396a7f6f97525555fefd3211e314f7b5c 100644
+--- a/code/direct_alignment/loss.py
++++ b/code/direct_alignment/loss.py
+@@ -1,3 +1,4 @@
++# STUDY: 离线偏好优化的损失实现。训练循环传入策略和参考响应概率，损失模块定义每个方法的比较方式和统计。
+ # Direct Alignment Algorithm Loss Functions
+ #
+ # Educational implementations for RLHF Book (https://rlhfbook.com)
+@@ -16,6 +17,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ 
++# STUDY: 将 logits 与下一 token 标签对齐，按掩码聚合指定响应 token 的 log-prob。序列级损失消费聚合结果。
+ def compute_logprobs(
+     logits: torch.Tensor,
+     labels: torch.Tensor,
+@@ -54,6 +56,7 @@ def compute_logprobs(
+         return per_token_logps.sum(dim=-1)
+ 
+ 
++# STUDY: 以策略的 chosen/rejected margin 减去参考模型 margin。β 缩放后进入 log-sigmoid；label smoothing 调整正负标签的混合权重。
+ class DPOLoss(nn.Module):
+     """Direct Preference Optimization loss (Rafailov et al., 2023).
+ 
+@@ -135,6 +138,7 @@ class DPOLoss(nn.Module):
+         return losses.mean(), metrics
+ 
+ 
++# STUDY: 用平方目标约束相对 margin 到给定目标，过大的 margin 同样会引入惩罚。
+ class IPOLoss(nn.Module):
+     """Identity Preference Optimization loss (Azar et al., 2023).
+ 
+@@ -239,6 +243,7 @@ class SimPOLoss(nn.Module):
+         return losses.mean(), metrics
+ 
+ 
++# STUDY: 计算 log(1-exp(x))，用分段稳定表达式减轻 x 接近 0 时的消减误差。
+ def log1mexp(x: torch.Tensor) -> torch.Tensor:
+     """Compute log(1 - exp(x)) numerically stably.
+ 
+diff --git a/code/policy_gradients/loss.py b/code/policy_gradients/loss.py
+index f388ed6109f837dff07bb45bf50bd391c47f3744..22795725bf7bb00708459d277fb0a87f18863b88 100644
+--- a/code/policy_gradients/loss.py
++++ b/code/policy_gradients/loss.py
+@@ -1,3 +1,4 @@
++# STUDY: 策略梯度损失实现。输入来自 rollout 缓冲区的旧策略概率、奖励/优势和有效 token 掩码，返回用于更新模型的标量。
+ # Policy Gradient Loss Functions
+ #
+ # Original implementation by Zafir Stojanovski (@zafstojano)
+@@ -81,6 +82,7 @@ def get_approx_kl(
+     raise ValueError(f"Unsupported kl_estimator: {kl_estimator}")
+ 
+ 
++# STUDY: 用有效掩码加权累加，再用有效个数归一化；避免将 padding 纳入平均长度。
+ def masked_mean(
+     tensor: torch.Tensor,
+     mask: torch.Tensor | None,
+@@ -96,6 +98,7 @@ def masked_mean(
+     ).clamp_min(eps)
+ 
+ 
++# STUDY: 用新旧策略 log-prob 差得到 ratio，结合组内优势与裁剪计算目标，响应掩码决定有效位置。
+ class GRPOLoss(nn.Module):
+     """Group Relative Policy Optimization loss (Shao et al., 2024).
+ 
+@@ -134,6 +137,7 @@ class GRPOLoss(nn.Module):
+         return loss
+ 
+ 
++# STUDY: 把响应的 token log-ratio 聚合到序列级再计算 ratio；平均 log-ratio 对应逐 token ratio 的几何平均。
+ class GSPOLoss(nn.Module):
+     """Group-Sequence Policy Optimization loss (Zheng et al., 2025).
+ 

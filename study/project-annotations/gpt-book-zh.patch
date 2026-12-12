@@ -1,0 +1,135 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf286b1a4ad65407ed236f62f9d3daefa8ac5972
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# 《从零构建大模型》中文配套 · 中文学习入口
++
++固定上游版本 `f8cef3d20c14e088b083a652e199d98b3bf43033`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++第 4 章 [Notebook](ch04/01_main-chapter-code/ch04.ipynb) 与 [GPT 源码](ch04/01_main-chapter-code/gpt.py)
++
++本次注释范围：[`ch04/01_main-chapter-code/ch04.ipynb`](ch04/01_main-chapter-code/ch04.ipynb)、[`ch04/01_main-chapter-code/gpt.py`](ch04/01_main-chapter-code/gpt.py)。
++
++## 调用链
++
++```text
++文本 → GPTDatasetV1 窗口 → [B,T] → 因果 MHA/残差 → [B,T,V] → greedy
++```
++
++## 找到可以验证的中间量
++
++给长度 3 的序列画出 mask，再改动末 token 检查前两位置 logits；从 Notebook 阅读对应模型和生成单元。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/ch04/01_main-chapter-code/ch04.ipynb b/ch04/01_main-chapter-code/ch04.ipynb
+index 035959588f249c78aa00af0cca08c16939db3895..9ccc9cc841f7071e150de802e3ab7b3770177742 100644
+--- a/ch04/01_main-chapter-code/ch04.ipynb
++++ b/ch04/01_main-chapter-code/ch04.ipynb
+@@ -1149,6 +1149,7 @@
+    "metadata": {},
+    "outputs": [],
+    "source": [
++    "# STUDY: 第 4 章 GPT 接收 [B,T]，依次计算词与位置嵌入、解码块和 [B,T,V] logits。\n",
+     "class GPTModel(nn.Module):#召唤GPT!\n",
+     "    def __init__(self, cfg):\n",
+     "        super().__init__()\n",
+@@ -1434,6 +1435,7 @@
+    "metadata": {},
+    "outputs": [],
+    "source": [
++    "# STUDY: 取窗口最后一位置在词表轴上的最大 logit，将 id 沿时间轴追加。\n",
+     "def generate_text_simple(model, idx, max_new_tokens, context_size):\n",
+     "    # 预测单词的模块\n",
+     "    # idx 是当前上下文中的（batch, n_tokens）索引数组\n",
+diff --git a/ch04/01_main-chapter-code/gpt.py b/ch04/01_main-chapter-code/gpt.py
+index ef77f4f689302c57182dc6f1dcd90de16b27be64..b8b5692b90c250e1d491859af4520bb40aea8740 100644
+--- a/ch04/01_main-chapter-code/gpt.py
++++ b/ch04/01_main-chapter-code/gpt.py
+@@ -1,3 +1,4 @@
++# STUDY: 第 4 章 GPT 实现。文本先切成相邻 token 窗口，再经嵌入、Transformer 和 LM head 得到 logits。训练和生成入口共享这一张量契约。
+ # This file collects all the relevant code that we covered thus far
+ # throughout Chapters 2-4.
+ # This file can be run as a standalone script.
+@@ -12,6 +13,7 @@ from torch.utils.data import Dataset, DataLoader
+ #####################################
+ 
+ 
++# STUDY: 用 max_length 和 stride 切分 token 序列。输入和标签各长 T，标签向后移动一位；不同窗口可能重叠。
+ class GPTDatasetV1(Dataset):
+     def __init__(self, txt, tokenizer, max_length, stride):
+         self.input_ids = []
+@@ -52,6 +54,7 @@ def create_dataloader_v1(txt, batch_size=4, max_length=256,
+ #####################################
+ # Chapter 3
+ #####################################
++# STUDY: 因果 MHA。B=批大小，T=序列长度，H=头数，Dh=d_out/H。Q、K、V 的头数相同，T 不能超出预建 mask 容量。
+ class MultiHeadAttention(nn.Module):
+     def __init__(self, d_in, d_out, context_length, dropout, num_heads, qkv_bias=False):
+         super().__init__()
+@@ -77,6 +80,7 @@ class MultiHeadAttention(nn.Module):
+ 
+         # We implicitly split the matrix by adding a `num_heads` dimension
+         # Unroll last dim: (b, num_tokens, d_out) -> (b, num_tokens, num_heads, head_dim)
++        # STUDY: 把 [B,T,H×Dh] 拆成 [B,T,H,Dh]，再转为 [B,H,T,Dh]；transpose 产生共享存储的视图。
+         keys = keys.view(b, num_tokens, self.num_heads, self.head_dim)
+         values = values.view(b, num_tokens, self.num_heads, self.head_dim)
+         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim)
+@@ -87,12 +91,14 @@ class MultiHeadAttention(nn.Module):
+         values = values.transpose(1, 2)
+ 
+         # Compute scaled dot-product attention (aka self-attention) with a causal mask
++        # STUDY: 沿 Dh 做每头点积得到 [B,H,T,T]；最后两轴依次是查询位置和键位置。
+         attn_scores = queries @ keys.transpose(2, 3)  # Dot product for each head
+ 
+         # Original mask truncated to the number of tokens and converted to boolean
+         mask_bool = self.mask.bool()[:num_tokens, :num_tokens]
+ 
+         # Use the mask to fill attention scores
++        # STUDY: True 对应严格上三角未来位置。mask 广播到 B 和 H，softmax 在键轴归一化。
+         attn_scores.masked_fill_(mask_bool, -torch.inf)
+ 
+         attn_weights = torch.softmax(attn_scores / keys.shape[-1]**0.5, dim=-1)
+@@ -102,6 +108,7 @@ class MultiHeadAttention(nn.Module):
+         context_vec = (attn_weights @ values).transpose(1, 2)
+ 
+         # Combine heads, where self.d_out = self.num_heads * self.head_dim
++        # STUDY: 把 [B,T,H,Dh] 合并回 [B,T,H×Dh]，contiguous 在非连续时产生副本。
+         context_vec = context_vec.contiguous().view(b, num_tokens, self.d_out)
+         context_vec = self.out_proj(context_vec)  # optional projection
+ 
+@@ -111,6 +118,7 @@ class MultiHeadAttention(nn.Module):
+ #####################################
+ # Chapter 4
+ #####################################
++# STUDY: 沿最后一维求每 token 的均值和方差，保留 [B,T,C]；仿射参数每个通道一项，在 batch 和 token 轴广播。
+ class LayerNorm(nn.Module):
+     def __init__(self, emb_dim):
+         super().__init__()
+@@ -149,6 +157,7 @@ class FeedForward(nn.Module):
+         return self.layers(x)
+ 
+ 
++# STUDY: PreNorm Decoder 块。因果多头注意力与逐 token FFN 都回到残差维度，便于两次相加。
+ class TransformerBlock(nn.Module):
+     def __init__(self, cfg):
+         super().__init__()
+@@ -182,6 +191,7 @@ class TransformerBlock(nn.Module):
+         return x
+ 
+ 
++# STUDY: 读入 [B,T] token，返回 [B,T,V] logits。学习位置 embedding 和词向量相加，后续由调用方决定损失或采样。
+ class GPTModel(nn.Module):
+     def __init__(self, cfg):
+         super().__init__()
+@@ -207,6 +217,7 @@ class GPTModel(nn.Module):
+         return logits
+ 
+ 
++# STUDY: greedy 生成每轮裁剪上下文并重算，取末位置最大 logit，沿时间轴追加一个 token。
+ def generate_text_simple(model, idx, max_new_tokens, context_size):
+     # idx is (B, T) array of indices in the current context
+     for _ in range(max_new_tokens):

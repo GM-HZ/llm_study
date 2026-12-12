@@ -1,0 +1,49 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..055d559bbdcbcf0a6fe5c754c842547d58348754
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# 《RLHF Book》中文译本 · 中文学习入口
++
++固定上游版本 `af321f73f469019b9d481a4fd96403c9b6a871f1`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[奖励模型](chapters/07-reward-models.md)、[策略梯度](chapters/11-policy-gradients.md)、[直接对齐](chapters/12-direct-alignment.md)
++
++本次注释范围：[`chapters/12-direct-alignment.md`](chapters/12-direct-alignment.md)。
++
++## 调用链
++
++```text
++chosen/rejected 回答的 log-prob → 策略和参考分别作差 → DPO margin → logsigmoid
++```
++
++## 找到可以验证的中间量
++
++令策略和参考的 margin 相等，手算单样本损失 ln(2)。对比参考项在训练与日志中的作用。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/chapters/12-direct-alignment.md b/chapters/12-direct-alignment.md
+index 0f0fd3c8d33e9ddae1cdf24a11fb095cafb11a4e..dc97f437600c581f8361ad17f355b491489cd697 100644
+--- a/chapters/12-direct-alignment.md
++++ b/chapters/12-direct-alignment.md
+@@ -185,13 +185,17 @@ DPO损失函数的典型实现如下 [@rafailov2024direct]：
+ import torch.nn.functional as F
+ 
+ # logps 是仅对回答 token 求和的序列 log 概率；参考模型保持冻结
++# STUDY: 每个偏好对已各自归约为一个回答序列的 log-prob；此处相减保留偏好对批次轴。
+ pi_logratios = policy_chosen_logps - policy_rejected_logps
+ ref_logratios = reference_chosen_logps - reference_rejected_logps
+ 
++# STUDY: 基线校正后得到每个样本的隐式 margin。若 policy 等于 reference，margin=0，单样本 loss 等于 ln(2)。
+ logits = pi_logratios - ref_logratios  # 即 h_{\pi_\theta}^{y_w,y_l}
+ 
++# STUDY: logsigmoid 直接在 log 域计算二分类目标，避免先算 sigmoid 再取 log 的数值风险。后续由训练循环归约样本。
+ losses = -F.logsigmoid(beta * logits)
+ 
++# STUDY: 日志中的隐式奖励由相对 log-prob 得到，detach 切断统计值与训练梯度图的连接。
+ chosen_rewards = beta * (policy_chosen_logps - reference_chosen_logps).detach()
+ rejected_rewards = beta * (policy_rejected_logps - reference_rejected_logps).detach()
+ ```

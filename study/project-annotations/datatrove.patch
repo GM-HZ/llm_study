@@ -1,0 +1,84 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d333e05af5c8e5821be7a07ad0abe2dacc1f6fa6
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# DataTrove MinHash 去重 · 中文学习入口
++
++固定上游版本 `9c0691e8a4f7f394046075fcb287875725cd6580`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[MinHash pipeline](src/datatrove/pipeline/dedup/minhash.py)
++
++本次注释范围：[`src/datatrove/pipeline/dedup/minhash.py`](src/datatrove/pipeline/dedup/minhash.py)。
++
++## 调用链
++
++```text
++文档 → shingle/签名 → 同桶候选对 → 连通分量 → 去重输出
++```
++
++## 找到可以验证的中间量
++
++用三篇文档组成 A-B、B-C 两条候选边，跟踪连通分量和移除记录如何回到原分片位置。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/src/datatrove/pipeline/dedup/minhash.py b/src/datatrove/pipeline/dedup/minhash.py
+index 864778efa126dab8345add23a48c2ae9fb7b8732..74cd27ade54c18e4b1da49e37d4ac5d4ba7215bc 100644
+--- a/src/datatrove/pipeline/dedup/minhash.py
++++ b/src/datatrove/pipeline/dedup/minhash.py
+@@ -1,3 +1,4 @@
++# STUDY: DataTrove MinHash 多阶段去重。签名、候选边、连通分量和过滤由中间文件连接。
+ import contextlib
+ import hashlib
+ import heapq
+@@ -38,6 +39,7 @@ SENTINEL = (1 << 32) - 1
+ 
+ 
+ @dataclass
++# STUDY: 配置 shingle 和 LSH 桶参数，影响相似样本命中同一桶的概率。
+ class MinhashConfig:
+     """Configuration for Min-Hash deduplication
+ 
+@@ -121,6 +123,7 @@ def read_sigs(
+             )
+ 
+ 
++# STUDY: 对文本的 shingle 取多组最小哈希并保存签名和文档索引。
+ class MinhashDedupSignature(PipelineStep):
+     """Minhash Deduplication: First Pipeline Step
+ 
+@@ -321,6 +324,7 @@ class MinhashDedupSignature(PipelineStep):
+                         )
+ 
+ 
++# STUDY: 按桶读取签名并产生候选文档对，可将不同原始分片中的相似项连接。
+ class MinhashDedupBuckets(PipelineStep):
+     """Minhash Deduplication: Second Pipeline Step
+ 
+@@ -497,6 +501,7 @@ class MinhashDedupBuckets(PipelineStep):
+                     out_index.close()
+ 
+ 
++# STUDY: 用并查集合并候选边的连通分量，为过滤阶段生成需移除的索引。
+ class MinhashDedupCluster(PipelineStep):
+     """Minhash Deduplication: Third Pipeline Step
+ 
+@@ -554,6 +559,7 @@ class MinhashDedupCluster(PipelineStep):
+             union_set[x] = parent(union_set[x])
+             return union_set[x]
+ 
++        # STUDY: 找两个元素的根，按集合大小合并不同根，避免树高无谓增长。
+         def union(v_a, v_b):
+             root_a = parent(v_a)
+             root_b = parent(v_b)
+@@ -608,6 +614,7 @@ class MinhashDedupCluster(PipelineStep):
+                         output_mg.write(f"{file:06d}.sizes", struct.pack("<I", set_size[p]))
+ 
+ 
++# STUDY: 重新扫描输入文档流，按照原来的分片和编号移除命中项。
+ class MinhashDedupFilter(PipelineStep):
+     """Minhash Deduplication: Fourth (and final) Pipeline Step
+ 

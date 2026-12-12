@@ -1,0 +1,94 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a0511cdc9bfe74062a1632184ddc81c969498a1
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# llm.c CPU GPT-2 路径 · 中文学习入口
++
++固定上游版本 `f1e2ace651495b74ae22d45d1723443fd00ecd3a`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[训练核心](train_gpt2.c)
++
++本次注释范围：[`train_gpt2.c`](train_gpt2.c)。
++
++## 调用链
++
++```text
++二进制 checkpoint → 连续参数/激活 → forward → backward → AdamW
++```
++
++## 找到可以验证的中间量
++
++在 T=3、C=4、NH=2 的例子中，从 qkv 寻址公式推导单个 head 的偏移与因果访问范围。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/train_gpt2.c b/train_gpt2.c
+index 029cd0842e8fc41a79bed04568f555dc9047c067..f2e2e85e121ead3f137fc9d7003938d36020493d 100644
+--- a/train_gpt2.c
++++ b/train_gpt2.c
+@@ -7,7 +7,7 @@ This version is the clean, minimal, reference. As such:
+ - it _does_ use a few OpenMP pragmas because this is a large speedup at very low cost
+ There will be other versions of this code that specialize it and make it fast.
+ */
+-
++// STUDY: GPT-2 CPU 训练参考实现。参数和激活使用连续 float 缓冲区，前向、反向及参数更新显式寻址。
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <ctype.h>
+@@ -159,7 +159,7 @@ void layernorm_backward(float* dinp, float* dweight, float* dbias,
+         }
+     }
+ }
+-
++// STUDY: 对 B×T 个位置计算 OC 个输出通道，在 C 维累加激活与权重的乘积。
+ void matmul_forward_naive(float* out,
+                          const float* inp, const float* weight, const float* bias,
+                          int B, int T, int C, int OC) {
+@@ -267,7 +267,7 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
+         }
+     }
+ }
+-
++// STUDY: qkv 为 [B,T,3C]，头维度为 C/NH；得分 [B,NH,T,T] 中每行只看当前和过去的键。
+ void attention_forward(float* out, float* preatt, float* att,
+                        float* inp,
+                        int B, int T, int C, int NH) {
+@@ -498,7 +498,7 @@ void crossentropy_forward(float* losses,
+         }
+     }
+ }
+-
++// STUDY: 合并 softmax 与交叉熵梯度，逐有效词表元素累加 dloss×(p−one_hot)。
+ void crossentropy_softmax_backward(float* dlogits,
+                            float* dlosses, float* probs, int* targets,
+                            int B, int T, int V, int Vp) {
+@@ -761,7 +761,7 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
+     model->seq_len = 0;
+     model->mean_loss = -1.0f; // -1.0f will designate no loss
+ }
+-
++// STUDY: 输入 token 和可选目标由调用方提供。依次构造 embedding、块激活与 logits，有目标时计算损失。
+ void gpt2_forward(GPT2 *model, int* inputs, int* targets, size_t B, size_t T) {
+     // targets are optional and could be NULL
+ 
+@@ -894,7 +894,7 @@ void gpt2_zero_grad(GPT2 *model) {
+     if(model->grads_memory != NULL) { memset(model->grads_memory, 0, model->num_parameters * sizeof(float)); }
+     if(model->grads_acts_memory != NULL) { memset(model->grads_acts_memory, 0, model->num_activations * sizeof(float)); }
+ }
+-
++// STUDY: 以反向顺序遍历层和算子，残差等共享路径向梯度缓冲相加。
+ void gpt2_backward(GPT2 *model) {
+ 
+     // double check we forwarded previously, with targets
+@@ -1003,7 +1003,7 @@ void gpt2_backward(GPT2 *model) {
+     }
+     encoder_backward(grads.wte, grads.wpe, grads_acts.encoded, model->inputs, B, T, C);
+ }
+-
++// STUDY: 按步数修正 AdamW 的矩估计，调用前应已经算出本次更新的梯度。
+ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, float eps, float weight_decay, int t) {
+     // reference: https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html
+ 

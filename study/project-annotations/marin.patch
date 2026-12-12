@@ -1,0 +1,93 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd1aeed593dea7bcc0e9491a827e40d1782e2a2e
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# Marin · Levanter 训练核心 · 中文学习入口
++
++固定上游版本 `db3f2ef3b905b25cef54ec7919c20d6b8c707e75`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[BatchSchedule](lib/levanter/src/levanter/schedule.py) 与 [语言模型损失](lib/levanter/src/levanter/models/lm_model.py)
++
++本次注释范围：[`lib/levanter/src/levanter/models/lm_model.py`](lib/levanter/src/levanter/models/lm_model.py)、[`lib/levanter/src/levanter/schedule.py`](lib/levanter/src/levanter/schedule.py)。
++
++## 调用链
++
++```text
++step → 全局 batch 调度和样本游标 → 命名轴张量 → next-token loss
++```
++
++## 找到可以验证的中间量
++
++挑两个 batch 阶段手算边界累计样本数，追踪 Pos/Vocab 和掩码的对齐；JAX/分布式行为按上游验证。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/lib/levanter/src/levanter/models/lm_model.py b/lib/levanter/src/levanter/models/lm_model.py
+index d5d421c3d1e34596a15b8e8713eb56c5c01f20ac..1ffac03c542c65e01b7d3ca6be5774c7c68489aa 100644
+--- a/lib/levanter/src/levanter/models/lm_model.py
++++ b/lib/levanter/src/levanter/models/lm_model.py
+@@ -1,3 +1,4 @@
++# STUDY: Levanter 语言模型协议和 next-token loss，使用 Haliax 命名轴表达位置、特征及词表维。
+ # Copyright The Levanter Authors
+ # SPDX-License-Identifier: Apache-2.0
+ 
+@@ -317,6 +318,7 @@ class LmHeadModel(eqx.Module, Generic[LmConfigT]):
+     def vocab_size(self) -> int:
+         return self.Vocab.size
+ 
++    # STUDY: 从输入样本取得命名轴激活，以相同位置轴对齐目标与有效掩码，再按配置归约。
+     def compute_next_token_loss(
+         self,
+         example: LmExample,
+@@ -362,6 +364,7 @@ class LmHeadModel(eqx.Module, Generic[LmConfigT]):
+         loss_dtype: Optional[jnp.dtype] = jnp.float32,
+         logit_soft_cap: Optional[float] = None,
+     ) -> jnp.ndarray | NamedArray:
++        # STUDY: 将辅助项与主干激活分离，主干进入语言模型输出头，辅助项随后合入训练目标。
+         activations, aux_loss = split_activations(activations)
+         loss = maybe_fused_next_token_loss(
+             self.Pos,
+diff --git a/lib/levanter/src/levanter/schedule.py b/lib/levanter/src/levanter/schedule.py
+index ca81f13a269c27b174d0784444f2ca8e3c59dd26..4a11729d169d4e513fdca00007271a905d51988b 100644
+--- a/lib/levanter/src/levanter/schedule.py
++++ b/lib/levanter/src/levanter/schedule.py
+@@ -1,3 +1,4 @@
++# STUDY: Levanter 以训练 step 表示分段超参数和 batch 大小，通过样本累计数把训练进度与数据位置对应起来。
+ # Copyright The Levanter Authors
+ # SPDX-License-Identifier: Apache-2.0
+ 
+@@ -9,6 +10,7 @@ T = TypeVar("T")
+ 
+ 
+ @dataclass
++# STUDY: 记录某个 step 开始生效的配置值，按全局训练步定位。
+ class ScheduleStep(typing.Generic[T]):
+     start: int
+     value: T
+@@ -26,6 +28,7 @@ def _is_scalar(schedule_or_t: Sequence[ScheduleStep[T]] | T) -> bool:
+     )
+ 
+ 
++# STUDY: 标量直接用作常量配置，调度序列则按当前 step 选已生效的阶段。
+ def value_at_step(schedule_or_t: Sequence[ScheduleStep[T]] | T, step: int) -> T:
+     """
+     Given a schedule or a single value, return the value at the given step.
+@@ -57,6 +60,7 @@ class BatchSegment:
+     offset: int  # The cumulative number of data points processed up to the start of this segment.
+ 
+ 
++# STUDY: 跟踪每段全局 batch size，并使累计样本数可跨阶段计算。
+ class BatchSchedule:
+     """
+     A class that schedules the batch size for each training step. The schedule can be either a fixed batch size or a
+@@ -87,6 +91,7 @@ class BatchSchedule:
+                 # Update the offset and the next segment start, if the segment is bounded.
+                 if until < BIG_INT:
+                     # (until - start) steps each process 'value' data points.
++                    # STUDY: 该段 step 区间为 [start,until)，样本数等于区间长度乘每步全局 batch；下一段从累计 offset 开始。
+                     total_offset += (until - start) * step.value
+ 
+     def _segment_for_step(self, step: int) -> BatchSegment:

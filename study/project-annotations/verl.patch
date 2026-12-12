@@ -1,0 +1,84 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8cd21d2628525978b9f93c535c43f6b8ebddc2c
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# verl PPO/GRPO 数学核心 · 中文学习入口
++
++固定上游版本 `bb7ae42ac4a935d43973ac60b1470db97e08dc49`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[优势估计和策略损失](verl/trainer/ppo/core_algos.py)
++
++本次注释范围：[`verl/trainer/ppo/core_algos.py`](verl/trainer/ppo/core_algos.py)。
++
++## 调用链
++
++```text
++rollout 的 token reward → GAE 或组内 GRPO 优势 → ratio/clip → masked loss
++```
++
++## 找到可以验证的中间量
++
++构造两条同组响应，检查掩码为零的位置是否对 loss 有贡献，再对比组内标准化的开关。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index 7373009f17bb57c76e7e4ecfb21f6591d41510d6..d39b63de2743ff2f208820e18146c4a4c3a0cedc 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -1,3 +1,4 @@
++# STUDY: PPO 风格训练的张量计算模块。与 rollout 编排分开，负责优势、KL 和策略损失。
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
+ # Copyright 2022 The HuggingFace Team. All rights reserved.
+ #
+@@ -213,6 +214,7 @@ def get_kl_controller(kl_ctrl):
+ 
+ 
+ @register_adv_est(AdvantageEstimator.GAE)  # or simply: @register_adv_est("gae")
++# STUDY: 输入奖励、价值和掩码均为 [B,T]，反向遍历生成位置，分别生成优势与回报。
+ def compute_gae_advantage_return(
+     token_level_rewards: torch.Tensor,
+     values: torch.Tensor,
+@@ -248,6 +250,7 @@ def compute_gae_advantage_return(
+         gen_len = token_level_rewards.shape[-1]
+ 
+         for t in reversed(range(gen_len)):
++            # STUDY: 按样本计算 δ_t=r_t+γV_next−V_t，掩码为 0 时保留递推状态，整段计算不记录梯度。
+             delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
+             lastgaelam_ = delta + gamma * lam * lastgaelam
+ 
+@@ -265,6 +268,7 @@ def compute_gae_advantage_return(
+ 
+ # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
+ @register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
++# STUDY: 把 token reward 归约为 [B]，按 prompt 索引分组并中心化；可选用组内标准差缩放。
+ def compute_grpo_outcome_advantage(
+     token_level_rewards: torch.Tensor,
+     response_mask: torch.Tensor,
+@@ -332,6 +336,7 @@ def compute_grpo_outcome_advantage(
+ 
+ 
+ @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
++# STUDY: 向量化变体将样本按组得到的统计量映射回样本，再用响应掩码扩展到 token 轴。
+ def compute_grpo_vectorized_outcome_advantage(
+     token_level_rewards: torch.Tensor,
+     response_mask: torch.Tensor,
+@@ -1137,6 +1142,7 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
+     return token_level_scores - kl * kl_ratio
+ 
+ 
++# STUDY: 归约逐 token 损失和 mask。归约方式会改变长度不同的回答对更新的相对权重。
+ def agg_loss(
+     loss_mat: torch.Tensor,
+     loss_mask: torch.Tensor,
+@@ -1308,6 +1314,7 @@ def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+ 
+ 
+ @register_policy_loss("vanilla")  # type: ignore[arg-type]
++# STUDY: 由新旧 log-prob 得到策略比率，结合优势和裁剪区间构造 PPO 损失。
+ def compute_policy_loss_vanilla(
+     old_log_prob: torch.Tensor,
+     log_prob: torch.Tensor,

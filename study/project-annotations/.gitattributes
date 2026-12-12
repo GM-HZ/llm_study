@@ -1,0 +1,2 @@
+# Patch context and additions preserve the upstream files' original line endings.
+*.patch -text

@@ -40,6 +40,31 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 bash scripts/clone_llm_references.sh
 ```
 
+## 中文源码注释
+
+各独立仓库的 `codex/study-annotations` 分支以 `STUDY.md` 为阅读入口，源码中的 `# STUDY:` 注释沿实际调用链解释关键计算。补丁和固定上游版本随主仓库保存。
+
+| 项目 | 本地学习入口 | 可恢复补丁 |
+|---|---|---|
+| MiniMind | [源码地图与阅读顺序](./study/project-annotations/minimind.md) | [minimind.patch](./study/project-annotations/minimind.patch) |
+| nanochat | [源码地图与阅读顺序](./study/project-annotations/nanochat.md) | [nanochat.patch](./study/project-annotations/nanochat.patch) |
+| SmolLM 文本 | [源码地图与阅读顺序](./study/project-annotations/smollm-text.md) | [smollm-text.patch](./study/project-annotations/smollm-text.patch) |
+
+其他书籍和项目的固定版本、学习范围与补丁见[完整索引](./study/project-annotations/README.md#其他项目与书籍)。本地已有学习分支时可直接切换，例如 `git -C projects/01_minimind switch codex/study-annotations`。重克隆后，按[恢复说明](./study/project-annotations/README.md#重克隆后恢复)应用对应补丁。以 MiniMind 为例，在主仓库根目录执行以下命令。
+
+```bash
+(
+set -e
+repo=projects/01_minimind
+base=96de8920ad12d888fb5c1c8ab4a42065f4c2ed98
+git -C "$repo" cat-file -e "$base^{commit}" || git -C "$repo" fetch --depth 1 origin "$base"
+git -C "$repo" switch -c codex/study-annotations "$base"
+git -C "$repo" -c core.whitespace=cr-at-eol apply --index --whitespace=error "$PWD/study/project-annotations/minimind.patch"
+git -C "$repo" commit -m "docs: restore Chinese study annotations"
+.venv/bin/python study/project-annotations/verify_annotations.py "$repo" "$base"
+)
+```
+
 ## 研究报告
 
 | 文档 | 内容 |

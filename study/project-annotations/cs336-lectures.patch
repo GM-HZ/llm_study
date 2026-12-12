@@ -1,0 +1,93 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..604fa0c5b843ee71b137a84d66988bf37523b2eb
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,21 @@
++# CS336 讲义源码 · 中文学习入口
++
++固定上游版本 `de53a9f979a6ee35f7d13a5e1aadee5ea1afc58e`。依赖、设备和运行入口参见本仓库上游 README、题目 PDF 或对应章节。
++
++## 阅读入口
++
++[Tokenizer 讲义](lecture_01.py) 与 [PyTorch 系统讲义](lecture_02.py)
++
++本次注释范围：[`lecture_01.py`](lecture_01.py)、[`lecture_02.py`](lecture_02.py)。
++
++## 调用链
++
++```text
++文本与 BPE → token；tensor shape/stride → FLOPs 与带宽估算 → 梯度累积
++```
++
++## 找到可以验证的中间量
++
++结合讲义手算 UTF-8 字节数与 token 数，然后比较同形的 contiguous 和 transpose 张量 stride。
++
++源码、Notebook 或章节中的新增注释以 `STUDY:` 标识。主仓库的校验工具按对应类型检查源码等价性。
+diff --git a/lecture_01.py b/lecture_01.py
+index b244cf007a7bff5339114e1dc0c5ced66bd61827..69192701218a4de6755483feba369df1bf5d48ad 100644
+--- a/lecture_01.py
++++ b/lecture_01.py
+@@ -1,3 +1,4 @@
++# STUDY: Tokenizer 讲义，比较字符、字节和 BPE。以同一文本的 token 数观察压缩效果。
+ import os
+ 
+ import regex
+@@ -511,6 +512,7 @@ class CharacterTokenizer(Tokenizer):
+         return "".join(map(chr, indices))
+ 
+ 
++# STUDY: UTF-8 的每个字节作为一个 id。多字节字符在解码时需重组为字节串。
+ class ByteTokenizer(Tokenizer):
+     """Represent a string as a sequence of bytes."""
+     def encode(self, string: str) -> list[int]:
+@@ -524,6 +526,7 @@ class ByteTokenizer(Tokenizer):
+         return string
+ 
+ 
++# STUDY: 从左到右扫描 id，遇到目标相邻对就消费两个位置并输出一个新 id；重叠候选不能重复消费。
+ def merge(indices: list[int], pair: tuple[int, int], new_index: int) -> list[int]:  # @inspect indices, @inspect pair, @inspect new_index
+     """Return `indices`, but with all instances of `pair` replaced with `new_index`."""
+     new_indices = []  # @inspect new_indices
+@@ -546,6 +549,7 @@ class BPETokenizerParams:
+ 
+ 
+ 
++# STUDY: 从字节开始执行学到的合并规则，词表用于将合并后的 id 解回字节。
+ class BPETokenizer(Tokenizer):
+     """BPE tokenizer given a set of merges and a vocabulary."""
+     def __init__(self, params: BPETokenizerParams):
+diff --git a/lecture_02.py b/lecture_02.py
+index 38171e8cb9656e4086b3f166b3dd5ce8b5731321..3123bde1237638398608fc97ff1fc46459f88b48 100644
+--- a/lecture_02.py
++++ b/lecture_02.py
+@@ -1,3 +1,4 @@
++# STUDY: 张量布局、计算量、带宽和训练循环讲义。用小例子把张量数学对应到内存和更新成本。
+ import math
+ import torch.nn.functional as F
+ import timeit
+@@ -110,6 +111,7 @@ def tensors_basics():
+     x = torch.zeros(B, S, H, D)
+ 
+ 
++# STUDY: shape 描述逻辑维度，stride 决定相邻逻辑位置的物理距离；视图共享存储，复制另占空间。
+ def tensors_memory():
+     text("Elements of tensors are generally floating point numbers.")
+ 
+@@ -446,6 +448,7 @@ def arithmetic_intensity_matrix_vector_product():
+     assert arithmetic_intensity < h100_accelerator_intensity
+     text("Memory-bound!")
+ 
++# STUDY: 矩阵乘沿收缩维累加。结合 FLOPs 与内存字节数判断算术强度怎样随尺寸变化。
+ def arithmetic_intensity_matmul():
+     n = 1024
+     x = torch.ones(n, n, dtype=torch.bfloat16, device=cuda_if_available())
+@@ -715,6 +718,7 @@ def train_loop():
+         optimizer.zero_grad(set_to_none=True)
+ 
+ 
++# STUDY: 对应一次参数更新的多个 micro-batch 要在同一尺度下累加梯度，并在完整更新后清理梯度。
+ def gradient_accumulation():
+     text("Large batch sizes: improve training stability")
+     text("However, activation memory scales with batch size, so might run out.")

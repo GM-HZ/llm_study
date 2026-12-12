@@ -1,6 +1,6 @@
 diff --git a/STUDY.md b/STUDY.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..892413faded5af9de6b8430ba409a8162f6d0827
+index 0000000000000000000000000000000000000000..233aab0fbad8489f600ea3166f264d5641593092
 --- /dev/null
 +++ b/STUDY.md
 @@ -0,0 +1,22 @@
@@ -12,7 +12,7 @@ index 0000000000000000000000000000000000000000..892413faded5af9de6b8430ba409a816
 +|---|---|---|
 +| 数据选择 | [FineWeb-Edu](text/data/fineweb-edu/README.md)、[FineMath](text/data/finemath/README.md) | 文档 → 质量评分 → 分数筛选 → token 分片 |
 +| 文本预训练 | [Nanotron 启动](text/pretraining/README.md)、[SmolLM3 第一阶段](text/pretraining/smollm3/stage1_8T.yaml) | 分片权重、序列长度、并行组、恢复路径、学习率与步数 |
-+| 预训练续跑 | [FineMath 持续预训练](text/pretraining/continual-pretraining/README.md)、[32K](text/pretraining/smollm3/long_context_4k_to_32k.yaml)、[64K](text/pretraining/smollm3/long_context_32k_to_64k.yaml) | 训练集合、上下文长度、RoPE theta、optimizer / scheduler 是否续接 |
++| 预训练续跑 | [FineMath 持续预训练](text/pretraining/continual-pretraining/README.md)、[32K](text/pretraining/smollm3/long_context_4k_to_32k.yaml)、[64K](text/pretraining/smollm3/long_context_32k_to_64.yaml) | 训练集合、上下文长度、RoPE theta、optimizer / scheduler 是否续接 |
 +| 指令数据与微调 | [SmolTalk](text/data/smoltalk/README.md)、[TRL 训练入口](text/finetuning/train.py) | 合成与过滤样本、文本列、LoRA 目标模块、累计 batch |
 +| 推理与评测 | [本地文本推理](tools/smollm_local_inference/README.md)、[SmolLM2 tasks](text/evaluation/smollm2/tasks.py)、[SmolLM3 tasks](text/evaluation/smollm3/tasks.py) | prompt → 生成 → 答案抽取或 judge → 聚合指标 |
 +
