@@ -1,0 +1,1691 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..892413faded5af9de6b8430ba409a8162f6d0827
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,22 @@
++# SmolLM 文本链路学习指南
++
++基于 huggingface/smollm 的 `438be18dae658a638f3a6976fdf5190bb6d68619`，许可证见 [LICENSE](LICENSE)。学习范围是 [text/](text/README.md) 的 Python 源码、训练 YAML 和 [本地文本推理](tools/smollm_local_inference/README.md) 的 Python 示例。
++
++| 阶段 | 入口 | 从数据或状态追踪 |
++|---|---|---|
++| 数据选择 | [FineWeb-Edu](text/data/fineweb-edu/README.md)、[FineMath](text/data/finemath/README.md) | 文档 → 质量评分 → 分数筛选 → token 分片 |
++| 文本预训练 | [Nanotron 启动](text/pretraining/README.md)、[SmolLM3 第一阶段](text/pretraining/smollm3/stage1_8T.yaml) | 分片权重、序列长度、并行组、恢复路径、学习率与步数 |
++| 预训练续跑 | [FineMath 持续预训练](text/pretraining/continual-pretraining/README.md)、[32K](text/pretraining/smollm3/long_context_4k_to_32k.yaml)、[64K](text/pretraining/smollm3/long_context_32k_to_64k.yaml) | 训练集合、上下文长度、RoPE theta、optimizer / scheduler 是否续接 |
++| 指令数据与微调 | [SmolTalk](text/data/smoltalk/README.md)、[TRL 训练入口](text/finetuning/train.py) | 合成与过滤样本、文本列、LoRA 目标模块、累计 batch |
++| 推理与评测 | [本地文本推理](tools/smollm_local_inference/README.md)、[SmolLM2 tasks](text/evaluation/smollm2/tasks.py)、[SmolLM3 tasks](text/evaluation/smollm3/tasks.py) | prompt → 生成 → 答案抽取或 judge → 聚合指标 |
++
++```text
++原始文本 → 评分或过滤 → tokenizer → token 分片
++    → Nanotron run_train.py + YAML → checkpoint
++语料 + checkpoint → TRL SFTTrainer → LoRA 更新
++checkpoint → LightEval 推理 → Doc / gold → 指标
++```
++
++预训练张量计算、梯度累积与 collective 的实现位于上游指定版本的 Nanotron。这个仓库提供数据脚本、训练配置和 launcher。评测的 generation 和聚合由 LightEval 及后端执行。实际运行前参考各目录的环境说明，区分配置里的远程 checkpoint、本地数据路径和集群资源。
++
++读 `stage1_8T.yaml` 时先算一个更新步的名义全局 token 数：3 × 1 × 192 × 4096 = 2,359,296。TP=2 表示两路层内分片，不能再把 token 数乘 2。然后对照 32K 和 64K 配置的累积步数、数据并行度与恢复标志，看长上下文阶段如何控制每步规模。SmolLM3 的 16 个 Q 头与 4 个 KV 头构成 GQA，单个 KV 头服务 4 个 Q 头。
+diff --git a/text/data/fineweb-edu/run_edu_bert.py b/text/data/fineweb-edu/run_edu_bert.py
+index df5814ff55408b31a7520a0cefc89403d03f638b..6b7fe0f6fce238860775f3c162493c51785c483f 100644
+--- a/text/data/fineweb-edu/run_edu_bert.py
++++ b/text/data/fineweb-edu/run_edu_bert.py
+@@ -1,9 +1,11 @@
++# STUDY: 将训练好的教育质量评分器应用到语料。按样本索引取分片，批推理后写连续分数与 0–5 档位。
+ import torch
+ import argparse
+ from transformers import AutoTokenizer, AutoModelForSequenceClassification
+ from datasets import load_dataset
+ 
+ 
++# STUDY: 输入模型、数据集与分片编号；只处理 i % num_shards == shard 的样本，并按 shard 区分发布配置。
+ def main(args):
+     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+     model = AutoModelForSequenceClassification.from_pretrained(
+@@ -23,6 +25,7 @@ def main(args):
+         lambda x, i: i % args.num_shards == args.shard, with_indices=True, num_proc=12
+     )
+ 
++    # STUDY: 动态补齐获得输入 [B,T]，在设备上前向且关闭梯度。每文档一个回归 logit，压去末轴后转 CPU FP32。
+     def compute_scores(batch):
+         inputs = tokenizer(
+             batch[args.text_column],
+@@ -35,6 +38,7 @@ def main(args):
+             logits = outputs.logits.squeeze(-1).float().cpu().numpy()
+ 
+         batch["score"] = logits.tolist()
++        # STUDY: 同时保存连续 score 和裁剪取整后的档位，之后的数据过滤可按阈值选文档。
+         batch["int_score"] = [int(round(max(0, min(score, 5)))) for score in logits]
+         return batch
+ 
+diff --git a/text/data/fineweb-edu/train_edu_bert.py b/text/data/fineweb-edu/train_edu_bert.py
+index 41dd7c8034b8435214f29218ad65ebe90f907097..2a412f30964dc53dfa0df7063d721dbeb22a2b4d 100644
+--- a/text/data/fineweb-edu/train_edu_bert.py
++++ b/text/data/fineweb-edu/train_edu_bert.py
+@@ -1,3 +1,4 @@
++# STUDY: 训练 FineWeb-Edu 数据评分器。固定 encoder/embedding，从有教育质量分数的样本学习一维回归头。
+ from transformers import (
+     AutoTokenizer,
+     DataCollatorWithPadding,
+@@ -13,6 +14,7 @@ import os
+ from sklearn.metrics import classification_report, confusion_matrix
+ 
+ 
++# STUDY: 模型输出通常 [N,1]。取整、裁剪为 0–5 后用于分档指标；macro 指标按类别平均，减少频繁类别的主导。
+ def compute_metrics(eval_pred):
+     precision_metric = evaluate.load("precision")
+     recall_metric = evaluate.load("recall")
+@@ -44,6 +46,7 @@ def compute_metrics(eval_pred):
+     }
+ 
+ 
++# STUDY: 分层划分数据 → 分词与动态 padding → 冻结底座 → Trainer 训练评分头 → 按验证 macro-F1 选 checkpoint。
+ def main(args):
+     dataset = load_dataset(
+         args.dataset_name, split="train", cache_dir="/scratch/cosmo/cache/", num_proc=8
+@@ -74,6 +77,7 @@ def main(args):
+     if not tokenizer.pad_token:
+         tokenizer.pad_token = tokenizer.eos_token
+ 
++    # STUDY: 截断文本到 tokenizer 的位置上限，labels 转 FP32；一维输出对应回归。batch 内长度由 collator 补齐。
+     def preprocess(examples):
+         batch = tokenizer(examples["text"], truncation=True)
+         batch["labels"] = np.float32(examples[args.target_column])
+@@ -82,6 +86,7 @@ def main(args):
+     dataset = dataset.map(preprocess, batched=True)
+     data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+ 
++    # STUDY: 冻结 embedding 和 encoder 的梯度，Trainer 更新其余可训练参数；标签分档只用于验证指标。
+     for param in model.bert.embeddings.parameters():
+         param.requires_grad = False
+     for param in model.bert.encoder.parameters():
+diff --git a/text/data/smoltalk/constraints/filter_ifeval_data.py b/text/data/smoltalk/constraints/filter_ifeval_data.py
+index 67e39e8eb00e3da9dfd3113f7f3f902b2af75271..6b7a8755afb3407838557544b8487b56896713f2 100644
+--- a/text/data/smoltalk/constraints/filter_ifeval_data.py
++++ b/text/data/smoltalk/constraints/filter_ifeval_data.py
+@@ -1,3 +1,4 @@
++# STUDY: SmolTalk 指令约束的验证入口。从数据行还原约束及其参数，检查生成回答是否满足要求。
+ import json
+ from typing import TYPE_CHECKING
+ 
+@@ -254,6 +255,7 @@ LANGUAGE_TO_CODE = {
+ }
+ 
+ 
++# STUDY: 将样例列转换成各条 IFEval 指令所需的关键词参数，随后由对应约束检查器消费。
+ def build_instruction_kwargs(row: dict) -> dict:
+     """Builds the list of `kwargs` for each instruction in `instruction_id_list`."""
+     kwargs = row["kwargs"]
+@@ -305,6 +307,7 @@ def filter_not_valid_rows(row: dict) -> bool:
+     return True
+ 
+ 
++# STUDY: 逐条执行约束验证，将各约束是否满足回填到数据行，供过滤和比较。
+ def get_ifeval_results(row: dict) -> dict:
+     """Checks if the `response` correct is OK using the IFEval benchmark code from `lm-evaluation-harness`."""
+     results = [row["response"]]
+diff --git a/text/data/smoltalk/constraints/pipeline/__init__.py b/text/data/smoltalk/constraints/pipeline/__init__.py
+index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..85d38fddf1655c94abe86901568f06fe2d40dcbb 100644
+--- a/text/data/smoltalk/constraints/pipeline/__init__.py
++++ b/text/data/smoltalk/constraints/pipeline/__init__.py
+@@ -0,0 +1 @@
++# STUDY: 约束数据流程的包入口；任务分配、生成提示与 JSON schema 分别在同目录子模块。
+diff --git a/text/data/smoltalk/constraints/pipeline/ifeval_tasks.py b/text/data/smoltalk/constraints/pipeline/ifeval_tasks.py
+index 0b58f1929c7066f253dc4070cb966c21e52aabdd..cf96d73dcbe1b0471049a5e2c7fab18a44162e48 100644
+--- a/text/data/smoltalk/constraints/pipeline/ifeval_tasks.py
++++ b/text/data/smoltalk/constraints/pipeline/ifeval_tasks.py
+@@ -1,3 +1,4 @@
++# STUDY: Distilabel 的 IFEval 任务节点，将指令文本转为验证器认识的约束 ID 和参数。
+ import json
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -11,6 +12,7 @@ if TYPE_CHECKING:
+     from distilabel.typing import ChatType, StepColumns
+ 
+ 
++# STUDY: 第一阶段确定样例含哪些约束 ID，输出给后续参数提取节点。
+ class IFEvalInstructionIdListAssignator(Task):
+     @property
+     def inputs(self) -> "StepColumns":
+@@ -40,6 +42,7 @@ class IFEvalInstructionIdListAssignator(Task):
+         return json.loads(output)
+ 
+ 
++# STUDY: 第二阶段为已确定的约束提取验证参数，用 JSON schema 限定结构化结果。
+ class IFEvalKwargsAssignator(Task):
+     @property
+     def inputs(self) -> "StepColumns":
+diff --git a/text/data/smoltalk/constraints/pipeline/json_schemas.py b/text/data/smoltalk/constraints/pipeline/json_schemas.py
+index 9056f49e002060b54d698f6b9a0628e1d5d66e72..47ad17e2028c6f4691fc363089449344bc92a6bc 100644
+--- a/text/data/smoltalk/constraints/pipeline/json_schemas.py
++++ b/text/data/smoltalk/constraints/pipeline/json_schemas.py
+@@ -1,3 +1,4 @@
++# STUDY: 约束验证参数的 JSON Schema。nullable 表示相应参数可缺省，枚举与数值边界约束结构化输出。
+ IFEVAL_RESPONSE_VERIFICATION_FUNCTION_ARGUMENTS_JSON_SCHEMA = {
+     "type": "object",
+     "properties": {
+diff --git a/text/data/smoltalk/constraints/pipeline/pipeline.py b/text/data/smoltalk/constraints/pipeline/pipeline.py
+index 043b4b93fb6fd724a9e5695e46cc80b5be96f197..dfdc80dbf1f627ec8a5963cdc5965f122a281f4c 100644
+--- a/text/data/smoltalk/constraints/pipeline/pipeline.py
++++ b/text/data/smoltalk/constraints/pipeline/pipeline.py
+@@ -1,3 +1,4 @@
++# STUDY: 组合指令生成、IFEval 约束 ID 分配和参数提取。pipeline 节点之间传递结构化样例行。
+ from distilabel.llms import vLLM
+ from distilabel.pipeline import Pipeline
+ from distilabel.steps.tasks import MagpieGenerator
+@@ -244,6 +245,7 @@ with Pipeline(name="ifeval-like-dataset").ray() as pipeline:
+         >> instruction_kwargs_assignator
+     )
+ 
++# STUDY: 入口运行管线并按上游参数发布数据；脚本被导入时保留节点配置。
+ if __name__ == "__main__":
+     distiset = pipeline.run(use_cache=True)
+     distiset.push_to_hub(
+diff --git a/text/data/smoltalk/constraints/pipeline/system_prompts.py b/text/data/smoltalk/constraints/pipeline/system_prompts.py
+index 12c1daf1d57ae1af8fa690c69d45add2b50bf3a3..739dd9716529dc4d870508e30718b53be65c6c09 100644
+--- a/text/data/smoltalk/constraints/pipeline/system_prompts.py
++++ b/text/data/smoltalk/constraints/pipeline/system_prompts.py
+@@ -1,3 +1,4 @@
++# STUDY: 约束数据管线使用的系统提示模板，为约束分类和参数提取说明输入、输出格式。
+ IFEVAL_SYSTEM_PROMPT = """
+ You are an AI assistant who responds to user queries by strictly following the instructions given. User queries will include specific constraints that you must adhere to when generating your response. These constraints may include:
+ 
+diff --git a/text/data/smoltalk/magpie_ultra_v1/pipeline.py b/text/data/smoltalk/magpie_ultra_v1/pipeline.py
+index add135f51ea3093a7f1db4545dfaf392b0ae222c..2a80b52424ceff0914eef08df62074558d9d41bb 100644
+--- a/text/data/smoltalk/magpie_ultra_v1/pipeline.py
++++ b/text/data/smoltalk/magpie_ultra_v1/pipeline.py
+@@ -1,3 +1,4 @@
++# STUDY: 构造 Magpie 合成对话和标注管线。生成指令/回答后结合难度、质量、类别等节点得到训练素材。
+ import faiss
+ import json
+ from typing import Union, Dict, Any, Literal, List, TYPE_CHECKING
+@@ -391,12 +392,14 @@ OUTPUT_CLASSIFICATION_JSON_SCHEMA = {
+ 
+ 
+ @step(inputs=["conversation"], outputs=["instruction"])
++# STUDY: 从已生成 conversation 的第一条消息取出指令，供后续打标签，不改变已有消息内容。
+ def GetInstruction(inputs: StepInput) -> "StepOutput":
+     for input in inputs:
+         input["instruction"] = input["conversation"][0]["content"]
+     yield inputs
+ 
+ 
++# STUDY: mission 决定提示模板和输出字段。输入是 instruction，输出是相关标签与模型元信息。
+ class AssignTags(Task):
+     mission: Literal["difficulty", "quality", "classification"]
+ 
+@@ -447,6 +450,7 @@ class AssignTags(Task):
+ 
+ 
+ # https://github.com/magpie-align/magpie/blob/b08a80193c92ea7ec329dd9c23d6c23450c283b5/exp/gen_ins.py#L134
++# STUDY: 只在本轮尚未生成 token 时压低若干 Markdown 起始 token 的 logit。id 对应这里选定的 Llama 3.1 词表。
+ def de_md_logits_processor_for_llama3_1(token_ids, logits):
+     # Only process the initial logits
+     if len(token_ids) == 0:
+diff --git a/text/data/smoltalk/rewrite/pipeline/__init__.py b/text/data/smoltalk/rewrite/pipeline/__init__.py
+index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..141197234ca003b946691f80c17625601fda0c8c 100644
+--- a/text/data/smoltalk/rewrite/pipeline/__init__.py
++++ b/text/data/smoltalk/rewrite/pipeline/__init__.py
+@@ -0,0 +1 @@
++# STUDY: 重写任务的包入口；样本拼装与模型调用配置分别放在 dataset.py 和 pipeline.py。
+diff --git a/text/data/smoltalk/rewrite/pipeline/dataset.py b/text/data/smoltalk/rewrite/pipeline/dataset.py
+index a8f80a2951f69e808149a1eee61baddbb8a4f9da..58e5717a5e8cbe79a5e633977db1a4ed80fd1ce4 100644
+--- a/text/data/smoltalk/rewrite/pipeline/dataset.py
++++ b/text/data/smoltalk/rewrite/pipeline/dataset.py
+@@ -1,3 +1,4 @@
++# STUDY: 从多个 FinePersonas 子集构造改写任务输入，统一成下游生成器使用的数据列。
+ from typing import TYPE_CHECKING, Any
+ 
+ from datasets import concatenate_datasets, load_dataset
+@@ -18,6 +19,7 @@ CONFIG_NAME_TO_SYSTEM_PROMPT = {
+ }
+ 
+ 
++# STUDY: 合并邮件、帖子等来源的数据，按模板构造需要改写的文本输入。
+ def get_dataset() -> "Dataset":
+     concise = get_finepersonas_emails_dataset("default")
+     unfriendly = get_finepersonas_emails_dataset("unfriendly_email_conversations")
+@@ -104,5 +106,6 @@ def get_finepersonas_tweets(
+     return dataset
+ 
+ 
++# STUDY: 从数据集选择固定上限的样本，避免对比时由某个输入来源独占规模。
+ def select_n(dataset: "Dataset", n: int) -> "Dataset":
+     return dataset.select(range(n))
+diff --git a/text/data/smoltalk/rewrite/pipeline/pipeline.py b/text/data/smoltalk/rewrite/pipeline/pipeline.py
+index b27528bf49fd845a889ca87682b3723f8f50437d..457bb03dbcec119474a776d2deef9df3e0359c5b 100644
+--- a/text/data/smoltalk/rewrite/pipeline/pipeline.py
++++ b/text/data/smoltalk/rewrite/pipeline/pipeline.py
+@@ -1,3 +1,4 @@
++# STUDY: 根据 dataset.py 的样例配置 Distilabel 文本生成，执行结果保存为重写语料。
+ from dataset import get_dataset
+ from distilabel.llms import vLLM
+ from distilabel.pipeline import Pipeline
+@@ -25,6 +26,7 @@ with Pipeline(name="smol-rewrite").ray() as pipeline:
+     )
+ 
+ 
++# STUDY: 主入口获取重写输入并用缓存运行生成任务，最后按上游目标发布。
+ if __name__ == "__main__":
+     dataset = get_dataset()
+     distiset = pipeline.run(dataset=dataset, dataset_batch_size=10000, use_cache=True)
+diff --git a/text/data/smoltalk/summarization/pipelines/cnn_daily_summaries.py b/text/data/smoltalk/summarization/pipelines/cnn_daily_summaries.py
+index f3834a6bad0d5e6bac9202b561110bba1de0acc5..a06c2890fa77a0403de61e80774f4d65818bf875 100644
+--- a/text/data/smoltalk/summarization/pipelines/cnn_daily_summaries.py
++++ b/text/data/smoltalk/summarization/pipelines/cnn_daily_summaries.py
+@@ -1,3 +1,4 @@
++# STUDY: 新闻摘要样本管线。用新闻文本构造摘要指令和对话输出，为 SmolTalk 补充摘要场景。
+ from typing import Any, TYPE_CHECKING
+ 
+ from datasets import load_dataset
+@@ -30,6 +31,7 @@ When presented with a news article, analyze its content, identify the key inform
+ """.lstrip()
+ 
+ 
++# STUDY: Distilabel 节点将文章输入格式化为消息，再将摘要结果整理为样例字段。
+ class NewsSummarization(Task):
+     @property
+     def inputs(self) -> "StepColumns":
+diff --git a/text/data/smoltalk/summarization/pipelines/email_summaries.py b/text/data/smoltalk/summarization/pipelines/email_summaries.py
+index e04820bdb51e45caa8a9e72d3c936e3ebe2da76e..03b199ea1342593e4ea07a62580b0d06fc71d49b 100644
+--- a/text/data/smoltalk/summarization/pipelines/email_summaries.py
++++ b/text/data/smoltalk/summarization/pipelines/email_summaries.py
+@@ -1,3 +1,4 @@
++# STUDY: 邮件摘要管线。将邮件语境转为摘要指令，收集生成结果和元信息。
+ from typing import Any, TYPE_CHECKING
+ 
+ import re
+@@ -48,6 +49,7 @@ EXTRACT_SUMMARIES_REGEX = re.compile(
+ )
+ 
+ 
++# STUDY: 按邮件任务模板构造请求，由同一管线中的生成模型产生摘要文本。
+ class EmailSummarization(Task):
+     @property
+     def inputs(self) -> "StepColumns":
+diff --git a/text/evaluation/smollm2/math_utils.py b/text/evaluation/smollm2/math_utils.py
+index 73345699e320cd49b7744a8a662fa03fc85d1394..d3a7434aa056651bee7deb9f6d85565039dac26a 100644
+--- a/text/evaluation/smollm2/math_utils.py
++++ b/text/evaluation/smollm2/math_utils.py
+@@ -1,3 +1,4 @@
++# STUDY: 评测用答案解析，从模型生成文本提取候选并规范化写法。函数依据数据集选取规则，输出交给匹配指标。
+ # Disclaimer: this code is adapted from the Qwen2.5-Math eval suite.
+ # Source: https://github.com/QwenLM/Qwen2.5-Math/blob/cb098e13/evaluation/parser.py
+ 
+@@ -206,6 +207,7 @@ unit_texts = [
+ unit_texts.extend([t + "s" for t in unit_texts])
+ 
+ 
++# STUDY: 统一空白、数学写法和单位；skip_unit 决定是否执行单位剥除。返回规范化字符串供比较。
+ def strip_string(string, skip_unit=False):
+     string = str(string).strip()
+     # linebreaks
+@@ -347,6 +349,7 @@ def strip_string(string, skip_unit=False):
+     return string
+ 
+ 
++# STUDY: 根据输出格式找显式答案；缺少标记时按选项回落到最后一个数值。提取规则会影响最终指标。
+ def extract_answer(pred_str, data_name, use_last_number=True):
+     pred_str = pred_str.replace("\u043a\u0438", "")
+ 
+@@ -417,6 +420,7 @@ def extract_answer(pred_str, data_name, use_last_number=True):
+     return pred
+ 
+ 
++# STUDY: 解析评测参考答案。MATH/Minerva 从题解抽取答案，GSM8K 按 #### 切分，其他数据集触发 NotImplementedError。
+ def parse_math_answer(text: str, data_name):
+     # parse ground truth
+     if data_name in ["math", "minerva_math"]:
+diff --git a/text/evaluation/smollm2/tasks.py b/text/evaluation/smollm2/tasks.py
+index 2359c9f97fcbcd816e8ceb46c3a78d24c24145c5..0c9c850b9fc767f17b6c2d8946c7c6d95586ffa3 100644
+--- a/text/evaluation/smollm2/tasks.py
++++ b/text/evaluation/smollm2/tasks.py
+@@ -1,3 +1,4 @@
++# STUDY: LightEval 的 SmolLM2 文本任务注册。将数据行映射到含 query、choices、gold_index 的 Doc，再由任务配置选择指标。
+ import re
+ import numpy as np
+ 
+@@ -52,6 +53,7 @@ def mmlu_pro_mc_prompt(line, task_name: str = None):
+         instruction=f"The following are multiple choice questions (with answers) about {topic}.\n\n",
+     )
+ 
++# STUDY: 生成填空形式的 MMLU 输入及候选文本，gold_index 指向正确候选。
+ def mmlu_cloze_prompt(line, task_name: str = None):
+     """MMLU prompt without choices"""
+     topic = line["subject"]
+@@ -74,6 +76,7 @@ def bbh_prompt(line, task_name: str = None):
+         gold_index=0,
+     )
+ 
++# STUDY: 生成数学题评测文档，将参考答案作为唯一 gold，最终分数依赖同目录数学解析器。
+ def prompt_math(line, task_name: str = None):
+     return Doc(
+         task_name=task_name,
+@@ -267,6 +270,7 @@ BBH_TASKS = [
+ 
+ TASKS_TABLE.extend(BBH_TASKS)
+ 
++# STUDY: 对预测和参考调用规范化逻辑后比较。样本级指标在 LightEval 聚合。
+ quasi_exact_match_math = SampleLevelMetric(
+     metric_name="qem",
+     sample_level_fn=ExactMatches(
+diff --git a/text/evaluation/smollm3/tasks.py b/text/evaluation/smollm3/tasks.py
+index 29e139175c41a8a3f19c4442fe3ef7f7cb7e5e09..587ccaa07fbc6e0e792fa925a62a7f7690a64b28 100644
+--- a/text/evaluation/smollm3/tasks.py
++++ b/text/evaluation/smollm3/tasks.py
+@@ -1,3 +1,4 @@
++# STUDY: SmolLM3 文本评测注册表，整合基础能力、多语言、数学与生成式 judge 任务。推理由 LightEval CLI 和所选 backend 驱动。
+ # Copyright 2020-2025 The HuggingFace Team. All rights reserved.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -383,6 +384,7 @@ TASKS_TABLE.extend(triviqa_tasks)
+ 
+ 
+ # BBH tasks
++# STUDY: 将 BBH 数据行转换成问题与 gold 的评测 Doc，按任务名保留归档信息。
+ def bbh_prompt(line, task_name: str = None):
+     return Doc(
+         task_name=task_name,
+@@ -510,6 +512,7 @@ MIXEVAL_HARD_TASKS_LIST = ",".join(["mixeval_hard:freeform", "mixeval_hard:multi
+ MAX_INPUT_TOKENS = 2048  # LightEval judges have max_model_len=8192 and require space for a long judge prompt. We allow 2048 tokens for the prediction to fit within the limit.
+ 
+ 
++# STUDY: 将开放式或选择式任务答案整理为 judge 输入，保存每题分数与审阅元数据。
+ class JudgeLLMMixEval(JudgeLLM):
+     def compute(self, sample_ids: list[str], responses: list, formatted_docs: list[Doc], **kwargs) -> dict[str, float]:
+         """
+@@ -528,6 +531,7 @@ class JudgeLLMMixEval(JudgeLLM):
+             prediction_text = remove_reasoning_tags(response[0].result[0], tag_pairs=REASONING_TAG_PAIRS).strip()
+ 
+             # Left-truncate the prediction to fit within the max input tokens for the judge model.
++            # STUDY: 超预算后以平均每 token 四字符估算长度，保留回答尾部以覆盖最终结论；实际保留的 token 数由判分模型词表决定。
+             if len(response[0].generated_tokens[0]) > MAX_INPUT_TOKENS:
+                 # One token is worth ~4 characters, so we estimate the number of characters to truncate.
+                 prediction_text = f"{prediction_text[-MAX_INPUT_TOKENS * 4 :]}"
+@@ -666,6 +670,7 @@ TASKS_TABLE.extend(
+ ###########
+ # GSMPlus #
+ ###########
++# STUDY: 将参考答案封装成唯一 gold，用 boxed 格式提示模型输出，跳过该配置无法按常规抽取评分的题型。
+ def gsm_plus_prompt(line, task_name: str = None):
+     # Prompt template adapted from
+     # - simple-evals: https://github.com/openai/simple-evals/blob/6e84f4e2aed6b60f6a0c7b8f06bbbf4bfde72e58/math_eval.py#L17
+diff --git a/text/finetuning/train.py b/text/finetuning/train.py
+index b7a5944767896fb0788ff65ed6e81eb3cf532202..8f09aa26f555219e5b35bd70bf280f1052185ae9 100644
+--- a/text/finetuning/train.py
++++ b/text/finetuning/train.py
+@@ -1,3 +1,4 @@
++# STUDY: 文本微调入口。按 CLI 选择模型、tokenizer 和数据列，用 Transformers 加载底座、PEFT 注入 LoRA，再由 TRL SFTTrainer 执行训练。
+ # Code adapted from https://github.com/huggingface/trl/blob/main/examples/research_projects/stack_llama/scripts/supervised_finetuning.py
+ # and https://huggingface.co/blog/gemma-peft
+ import argparse
+@@ -21,6 +22,7 @@ from transformers import (
+ from trl import SFTConfig, SFTTrainer
+ 
+ 
++# STUDY: 解析模型、数据、训练步数、每设备 micro-batch、累积和发布选项。默认数据字段是 content，默认底座为 SmolLM2-1.7B。
+ def get_args():
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--model_id", type=str, default="HuggingFaceTB/SmolLM2-1.7B")
+@@ -51,8 +53,10 @@ def get_args():
+     return parser.parse_args()
+ 
+ 
++# STUDY: 按配置准备模型、tokenizer、数据集和训练器。调用会下载所需产物、写 output_dir，并按上游配置记录 W&B 日志或发布模型。
+ def main(args):
+     # config
++    # STUDY: q_proj/v_proj 的有效权重增加 (alpha/r)·B@A，A=[r,输入维度]、B=[输出维度,r]；优化器主要更新这些低秩参数。
+     lora_config = LoraConfig(
+         r=16,
+         lora_alpha=32,
+@@ -62,6 +66,7 @@ def main(args):
+         task_type="CAUSAL_LM",
+     )
+     bnb_config = None
++    # STUDY: 启用时底座按 NF4 存储，矩阵乘配置 BF16 计算。独立的 optimizer 选项 paged_adamw_8bit 由 Trainer 配置决定。
+     if args.use_bnb:
+         bnb_config = BitsAndBytesConfig(
+             load_in_4bit=True,
+@@ -70,6 +75,7 @@ def main(args):
+         )
+     # load model and dataset
+     token = os.environ.get("HF_TOKEN", None)
++    # STUDY: device_map 将完整模型映射到上游指定进程索引对应的设备；具体 launcher 和后端要求见上游 README。
+     model = AutoModelForCausalLM.from_pretrained(
+         args.model_id,
+         quantization_config=bnb_config,
+@@ -78,6 +84,7 @@ def main(args):
+     )
+     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_id or args.model_id)
+ 
++    # STUDY: subset 作为 data_dir，split 控制读取范围。流式模式不使用默认的 CPU 核数作为 map 进程数。
+     data = load_dataset(
+         args.dataset_name,
+         data_dir=args.subset,
+@@ -88,6 +95,7 @@ def main(args):
+     )
+ 
+     # setup the trainer
++    # STUDY: 分词、collate、因果语言模型损失和参数更新由 TRL/Transformers 驱动。本入口提供文本列与长度上限，具体 label 构造取决于固定依赖版本。
+     trainer = SFTTrainer(
+         model=model,
+         processing_class=tokenizer,
+@@ -97,6 +105,7 @@ def main(args):
+             dataset_num_proc=args.num_proc,
+             max_seq_length=args.max_seq_length,
+             per_device_train_batch_size=args.micro_batch_size,
++            # STUDY: 更新一次累积多个 micro-batch。普通数据并行下，有效全局样本数约为每设备 batch × 累积次数 × 进程数。
+             gradient_accumulation_steps=args.gradient_accumulation_steps,
+             warmup_steps=args.warmup_steps,
+             max_steps=args.max_steps,
+diff --git a/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-3plus.yaml b/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-3plus.yaml
+index 503b2e864c4460eb9b7ef92421ad7bc92181cc74..bb4abacda6c4fdaf405227ffdc51e1e3a4a70ff7 100644
+--- a/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-3plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-3plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 fwedu-finemath-infiwebmath-3plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/fwedu-finemath-infiwebmath-3plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -34,6 +37,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -66,6 +70,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -85,6 +90,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -100,6 +106,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-4plus.yaml b/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-4plus.yaml
+index 64b01c4c55b9b0e959c234c8bf16db60c6fcebbc..0ef2a1e5b8882c4919e16c755d66fc5ee4511baa 100644
+--- a/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-4plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/160B-runs/fwedu-finemath-infiwebmath-4plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 fwedu-finemath-infiwebmath-4plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/fwedu-finemath-infiwebmath-4plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -34,6 +37,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -66,6 +70,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -85,6 +90,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -100,6 +106,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-3plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-3plus.yaml
+index 60513c45ac5e486e766118f37c47c41fe23fa6aa..aeab33d458f373a15ac33659c73bb2643ab2ea95 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-3plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-3plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 finemath-3plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/finemath-3plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-4plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-4plus.yaml
+index a65f5c06457ecbabd226860b631487b6ebb5d683..3986f31f21bd128526df327bd23d17589ccef381 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-4plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-4plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 finemath-4plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/finemath-4plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-3plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-3plus.yaml
+index a65b5463a5743e1acc13c2dafe4c691c61634e2b..236a9feca05f8f0476433598f309b8e370057fdd 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-3plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-3plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 finemath-infiwebmath-3plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/finemath-infiwebmath-3plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -29,6 +32,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -61,6 +65,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -80,6 +85,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -95,6 +101,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-4plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-4plus.yaml
+index d558f81576ffe8bdd3a4489d46d4ec7ae3879a05..0834a3eb2fcda00f7efd2fd5d06ab17c8308dfa3 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-4plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/finemath-infiwebmath-4plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 finemath-infiwebmath-4plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/finemath-infiwebmath-4plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -29,6 +32,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -61,6 +65,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -80,6 +85,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -95,6 +101,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-3plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-3plus.yaml
+index b51575f2e3c245b70a117176dd9fb04dad841590..be62f433240513475918de6fd8912bd033d1c1d1 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-3plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-3plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 infiwebmath-3plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/infiwebmath-3plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-4plus.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-4plus.yaml
+index a7880df1e71c69f4c5bfef07f8dc1f50e7962181..9b9fea6ae191409423805a5cf2a5edb4e38f6758 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-4plus.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath-4plus.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 infiwebmath-4plus，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/infewebmath-4plus
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath.yaml
+index 4adc18e5e7663af0645db6364379ab7c823fce1c..88c15186f927b316675bbca4fd2b21597a90bb15 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/infiwebmath.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 infiwebmath，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/infiwebmath
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/60B-runs/openwebmath.yaml b/text/pretraining/continual-pretraining/finemath/60B-runs/openwebmath.yaml
+index d4cdb04eb6ab80f80963ff78a8782522518df4eb..160ae8956cea654fe84e1d1d7f07626d142cd6a9 100644
+--- a/text/pretraining/continual-pretraining/finemath/60B-runs/openwebmath.yaml
++++ b/text/pretraining/continual-pretraining/finemath/60B-runs/openwebmath.yaml
+@@ -1,3 +1,5 @@
++# STUDY: FineMath 持续预训练配方 openwebmath，核对数据子集、底座模型和 token 预算。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 10000
+   checkpoints_path: checkpoints/openwebmath
+@@ -7,6 +9,7 @@ checkpoints:
+   load_optimizer: false
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -60,6 +64,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 128256
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -79,6 +84,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 1
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -94,6 +100,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: checkpoints/nanotron_pretrained_checkpoints/Nanotron-Llama-3.2-3B
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/continual-pretraining/finemath/finemath-tokenize.py b/text/pretraining/continual-pretraining/finemath/finemath-tokenize.py
+index 91fd38aea0e475316e5d1e70bb0e3bc0d80a9c9d..260a485553bf6569360d3dc0158889811f50973b 100644
+--- a/text/pretraining/continual-pretraining/finemath/finemath-tokenize.py
++++ b/text/pretraining/continual-pretraining/finemath/finemath-tokenize.py
+@@ -1,3 +1,4 @@
++# STUDY: FineMath 持续预训练的数据准备入口。DataTrove 从 Parquet 文本按指定词表编码并分片，实际执行提交到 Slurm。
+ import argparse
+ import os
+ 
+@@ -32,6 +33,7 @@ if __name__ == "__main__":
+         # "infiwebmath-ablation-new": "hf://datasets/Infi-MM/InfiMM-WebMath-40B",
+         # "owm-ablation": "hf://datasets/open-web-math/open-web-math/data",
+     }
++    # STUDY: 每个数据子集独立配置执行器和输出路径；max_toks 限制单个分片的 token 数，分词产物供对应 Nanotron 配置读取。
+     for name, path in dic.items():
+         dist_executor = SlurmPipelineExecutor(
+             job_name=f"tok-{name}",
+diff --git a/text/pretraining/smollm1/config_smollm1_135M.yaml b/text/pretraining/smollm1/config_smollm1_135M.yaml
+index 43ef7b638ca05c0527b54f210db4c085ee274942..d47860bae44824db7a58bc03ec1db8f85a0f11af 100644
+--- a/text/pretraining/smollm1/config_smollm1_135M.yaml
++++ b/text/pretraining/smollm1/config_smollm1_135M.yaml
+@@ -1,4 +1,6 @@
++# STUDY: config_smollm1_135M 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
+ # SmolLM1 135M trained on 600B tokens
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -6,6 +8,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -37,6 +40,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -63,6 +67,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -82,6 +87,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32 # 4 nodes
+   expert_parallel_size: 1
+@@ -97,6 +103,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm1/config_smollm1_1B.yaml b/text/pretraining/smollm1/config_smollm1_1B.yaml
+index f73234244eb8eb8b52a9d2a36b52c7ef4fbdc2c6..d434bdfb75b768eb6b0353d9bbc50a1f960aace8 100644
+--- a/text/pretraining/smollm1/config_smollm1_1B.yaml
++++ b/text/pretraining/smollm1/config_smollm1_1B.yaml
+@@ -1,4 +1,6 @@
++# STUDY: config_smollm1_1B 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
+ # SmolLM1 1.7B trained on 1T tokens
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -6,6 +8,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -57,6 +60,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -83,6 +87,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -102,6 +107,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 64 # 8 nodes
+   expert_parallel_size: 1
+@@ -117,6 +123,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 4
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm1/config_smollm1_360M.yaml b/text/pretraining/smollm1/config_smollm1_360M.yaml
+index c279e58f4a1e70e5c2802b459c1b4289ed5626aa..7b6f7b56bd6702074de31d40936cef1f6d5efd6b 100644
+--- a/text/pretraining/smollm1/config_smollm1_360M.yaml
++++ b/text/pretraining/smollm1/config_smollm1_360M.yaml
+@@ -1,4 +1,6 @@
++# STUDY: config_smollm1_360M 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
+ # SmolLM1 360M trained on 600B tokens
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -6,6 +8,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -37,6 +40,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -63,6 +67,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -82,6 +87,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 32
+   expert_parallel_size: 1
+@@ -97,6 +103,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 2
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm2/config_smollm2_135M.yaml b/text/pretraining/smollm2/config_smollm2_135M.yaml
+index 8dd7836d36859cd66af6a2f76f49f9dbfb2ef197..89fe9795be346d13c1615507a6784ebd3fa0d849 100644
+--- a/text/pretraining/smollm2/config_smollm2_135M.yaml
++++ b/text/pretraining/smollm2/config_smollm2_135M.yaml
+@@ -1,3 +1,5 @@
++# STUDY: config_smollm2_135M 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -5,6 +7,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -55,6 +59,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -74,6 +79,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 64
+   expert_parallel_size: 1
+@@ -89,6 +95,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm2/config_smollm2_1B.yaml b/text/pretraining/smollm2/config_smollm2_1B.yaml
+index 0c036e596d29e63542edad595c3dfd285122a500..8f4add9f9f7f4bdf9c87e31549b95d3a5f10e75e 100644
+--- a/text/pretraining/smollm2/config_smollm2_1B.yaml
++++ b/text/pretraining/smollm2/config_smollm2_1B.yaml
+@@ -1,3 +1,5 @@
++# STUDY: config_smollm2_1B 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -5,6 +7,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 25
+   dtype: bfloat16
+@@ -55,6 +59,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -74,6 +79,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 256
+   expert_parallel_size: 1
+@@ -89,6 +95,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm2/config_smollm2_360M.yaml b/text/pretraining/smollm2/config_smollm2_360M.yaml
+index 1603eb9817bd065820b99151373b91e78b9ecd9e..8bc227c93b1e9ce616694412000c6f3ec0a60f5b 100644
+--- a/text/pretraining/smollm2/config_smollm2_360M.yaml
++++ b/text/pretraining/smollm2/config_smollm2_360M.yaml
+@@ -1,3 +1,5 @@
++# STUDY: config_smollm2_360M 基础模型训练配方，按 Nanotron 版本解读并行策略、模型规模与词表。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: checkpoints
+@@ -5,6 +7,7 @@ checkpoints:
+   resume_checkpoint_path: null
+   save_final_state: false
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -28,6 +31,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 100
+   dtype: bfloat16
+@@ -55,6 +59,7 @@ model:
+     tie_word_embeddings: true
+     use_cache: true
+     vocab_size: 49152
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -74,6 +79,7 @@ optimizer:
+     torch_adam_is_fused: true
+   weight_decay: 0.01
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   dp: 128
+   expert_parallel_size: 1
+@@ -89,6 +95,7 @@ tokenizer:
+   tokenizer_max_length: null
+   tokenizer_name_or_path: HuggingFaceTB/cosmo2-tokenizer
+   tokenizer_revision: null
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm3/long_context_32k_to_64.yaml b/text/pretraining/smollm3/long_context_32k_to_64.yaml
+index 9f513bfd11e00d7c38d40287181b3c20385b68aa..bfeeb83948831c27d0ee9d90b5ec4859e00537e6 100644
+--- a/text/pretraining/smollm3/long_context_32k_to_64.yaml
++++ b/text/pretraining/smollm3/long_context_32k_to_64.yaml
+@@ -1,3 +1,5 @@
++# STUDY: SmolLM3 64K 长上下文配方，从指定 checkpoint 载入权重，重建 optimizer 和 scheduler。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: /scratch/elie-checkpoints-stage2-lc
+@@ -7,6 +9,7 @@ checkpoints:
+   resume_checkpoint_path: s3://smollm3/tp-fix-final-pre-training/elie-lc-prolong-think-chatml-mix01/20000
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -206,6 +209,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 50
+   dtype: bfloat16
+@@ -216,6 +220,7 @@ model:
+     _attn_implementation: llama3_ring_attention
+     _fused_rms_norm: true
+     _fused_rotary_emb: true
++    # STUDY: 训练序列可以拼入多篇文档。mask 限制跨文档可见性，同时保持自回归因果约束。
+     _use_doc_masking: true
+     _use_qkv_packed: true
+     ring_attn_heads_k_stride: 1
+@@ -232,6 +237,7 @@ model:
+     moe_config: null
+     num_attention_heads: 16
+     num_hidden_layers: 36
++    # STUDY: SmolLM3 用 Hq=16、Hkv=4，每个 KV 头服务 4 个 Q 头；hidden_size=2048 时 Dh=128。
+     num_key_value_heads: 4
+     pad_token_id: null
+     pretraining_tp: 2
+@@ -245,7 +251,9 @@ model:
+     vocab_size: 128256
+     z_loss_coefficient: 1.0e-05
+     z_loss_enabled: false
++    # STUDY: SmolLM3 每第四层采用 NoPE；其余层保留 RoPE。
+     no_rope_layer: 4
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -267,6 +275,7 @@ optimizer:
+   weight_decay_exclude_named_params:
+   - .*token_embedding.* 
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   context_parallel_size: 4
+   dp: 12
+@@ -292,6 +301,7 @@ tokenizer:
+ metrics_logging:
+   log_level: 1
+   log_detail_interval: 200
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 3
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm3/long_context_4k_to_32k.yaml b/text/pretraining/smollm3/long_context_4k_to_32k.yaml
+index 7f9efc5101fd1c310daebd6d3f1bb5c5d63f6dd0..822d5492bc77f02eca128e05e23be59b8dbe5b81 100644
+--- a/text/pretraining/smollm3/long_context_4k_to_32k.yaml
++++ b/text/pretraining/smollm3/long_context_4k_to_32k.yaml
+@@ -1,3 +1,5 @@
++# STUDY: SmolLM3 32K 长上下文配方，增大 RoPE theta，恢复 optimizer 和 scheduler。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: /scratch/elie-checkpoints-stage2-lc
+@@ -7,6 +9,7 @@ checkpoints:
+   resume_checkpoint_path: s3://smollm3/tp-fix-final-pre-training/elie-lc-prolong-think-chatml-mix01
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -203,6 +206,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 50
+   dtype: bfloat16
+@@ -213,6 +217,7 @@ model:
+     _attn_implementation: llama3_ring_attention
+     _fused_rms_norm: true
+     _fused_rotary_emb: true
++    # STUDY: 训练序列可以拼入多篇文档。mask 限制跨文档可见性，同时保持自回归因果约束。
+     _use_doc_masking: true
+     _use_qkv_packed: true
+     ring_attn_heads_k_stride: 1
+@@ -229,6 +234,7 @@ model:
+     moe_config: null
+     num_attention_heads: 16
+     num_hidden_layers: 36
++    # STUDY: SmolLM3 用 Hq=16、Hkv=4，每个 KV 头服务 4 个 Q 头；hidden_size=2048 时 Dh=128。
+     num_key_value_heads: 4
+     pad_token_id: null
+     pretraining_tp: 2
+@@ -242,7 +248,9 @@ model:
+     vocab_size: 128256
+     z_loss_coefficient: 1.0e-05
+     z_loss_enabled: false
++    # STUDY: SmolLM3 每第四层采用 NoPE；其余层保留 RoPE。
+     no_rope_layer: 4
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -264,6 +272,7 @@ optimizer:
+   weight_decay_exclude_named_params:
+   - .*token_embedding.*
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   context_parallel_size: 4
+   dp: 12
+@@ -289,6 +298,7 @@ tokenizer:
+ metrics_logging:
+   log_level: 1
+   log_detail_interval: 200
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 6
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm3/stage1_8T.yaml b/text/pretraining/smollm3/stage1_8T.yaml
+index c422ea5ae8e56dd698203e6d8644a0100bbe1dea..3d906edae7cba5a59b32e906aac77197095155de 100644
+--- a/text/pretraining/smollm3/stage1_8T.yaml
++++ b/text/pretraining/smollm3/stage1_8T.yaml
+@@ -1,3 +1,5 @@
++# STUDY: SmolLM3 初始 4K 数据配方，实际停止与恢复位置以 checkpoint 和 step 字段为准。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: /scratch/elie/checkpoints
+@@ -7,6 +9,7 @@ checkpoints:
+   resume_checkpoint_path: s3://smollm3/tp-fix-final-pre-training/1704-48n-part1
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -160,6 +163,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 50
+   dtype: bfloat16
+@@ -170,6 +174,7 @@ model:
+     _attn_implementation: flash_attention_2
+     _fused_rms_norm: true
+     _fused_rotary_emb: true
++    # STUDY: 训练序列可以拼入多篇文档。mask 限制跨文档可见性，同时保持自回归因果约束。
+     _use_doc_masking: true
+     _use_qkv_packed: true
+     attention_bias: false
+@@ -185,6 +190,7 @@ model:
+     moe_config: null
+     num_attention_heads: 16
+     num_hidden_layers: 36
++    # STUDY: SmolLM3 用 Hq=16、Hkv=4，每个 KV 头服务 4 个 Q 头；hidden_size=2048 时 Dh=128。
+     num_key_value_heads: 4
+     pad_token_id: null
+     pretraining_tp: 2
+@@ -198,7 +204,9 @@ model:
+     vocab_size: 128256
+     z_loss_coefficient: 1.0e-05
+     z_loss_enabled: false
++    # STUDY: SmolLM3 每第四层采用 NoPE；其余层保留 RoPE。
+     no_rope_layer: 4
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -220,6 +228,7 @@ optimizer:
+   weight_decay_exclude_named_params:
+   - .*token_embedding.*
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   context_parallel_size: 1
+   dp: 192
+@@ -246,6 +255,7 @@ tokenizer:
+ metrics_logging:
+   log_level: 1
+   log_detail_interval: 200
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm3/stage2_8T_9T.yaml b/text/pretraining/smollm3/stage2_8T_9T.yaml
+index c18ce53eb11945f52d4681a53abdf6bfff55a531..11c0356060cfb147469355c6a9e8da4354b8aba4 100644
+--- a/text/pretraining/smollm3/stage2_8T_9T.yaml
++++ b/text/pretraining/smollm3/stage2_8T_9T.yaml
+@@ -1,3 +1,5 @@
++# STUDY: SmolLM3 中间数据配方，从第 3450001 步启用第二个 data stage。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: /scratch/loubna-checkpoints-stage2
+@@ -7,6 +9,7 @@ checkpoints:
+   resume_checkpoint_path: s3://smollm3/tp-fix-final-pre-training/1205-48n-part1-fix/3450000
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -311,6 +314,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 50
+   dtype: bfloat16
+@@ -321,6 +325,7 @@ model:
+     _attn_implementation: flash_attention_2
+     _fused_rms_norm: true
+     _fused_rotary_emb: true
++    # STUDY: 训练序列可以拼入多篇文档。mask 限制跨文档可见性，同时保持自回归因果约束。
+     _use_doc_masking: true
+     _use_qkv_packed: true
+     attention_bias: false
+@@ -336,6 +341,7 @@ model:
+     moe_config: null
+     num_attention_heads: 16
+     num_hidden_layers: 36
++    # STUDY: SmolLM3 用 Hq=16、Hkv=4，每个 KV 头服务 4 个 Q 头；hidden_size=2048 时 Dh=128。
+     num_key_value_heads: 4
+     pad_token_id: null
+     pretraining_tp: 2
+@@ -349,7 +355,9 @@ model:
+     vocab_size: 128256
+     z_loss_coefficient: 1.0e-05
+     z_loss_enabled: false
++    # STUDY: SmolLM3 每第四层采用 NoPE；其余层保留 RoPE。
+     no_rope_layer: 4
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -371,6 +379,7 @@ optimizer:
+   weight_decay_exclude_named_params:
+   - .*token_embedding.*
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   context_parallel_size: 1
+   dp: 192
+@@ -397,6 +406,7 @@ tokenizer:
+ metrics_logging:
+   log_level: 1
+   log_detail_interval: 200
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/text/pretraining/smollm3/stage3_9T_11T.yaml b/text/pretraining/smollm3/stage3_9T_11T.yaml
+index e2248b8994554b16d0c5128ee12e399808de5fe6..02a4adbf5cade37cc2b8effc74d53e238212ec86 100644
+--- a/text/pretraining/smollm3/stage3_9T_11T.yaml
++++ b/text/pretraining/smollm3/stage3_9T_11T.yaml
+@@ -1,3 +1,5 @@
++# STUDY: SmolLM3 最后一个 4K 配方，第 4198001 步同时切换数据阶段并开始学习率衰减。
++# STUDY: checkpoint 路径与恢复范围。load_optimizer 和 load_lr_scheduler 控制是否恢复优化状态和学习率进度。
+ checkpoints:
+   checkpoint_interval: 2000
+   checkpoints_path: /scratch/loubna-checkpoints-stage2
+@@ -7,6 +9,7 @@ checkpoints:
+   resume_checkpoint_path: s3://smollm3/tp-fix-final-pre-training/loubna-2105-decay
+   save_final_state: true
+   save_initial_state: false
++# STUDY: 由 start_training_step 选择数据阶段。存在 dataset_weights 时，权重与分片目录列表按位置一一对应。
+ data_stages:
+ - data:
+     dataset:
+@@ -494,6 +497,7 @@ logging:
+   iteration_step_info_interval: 1
+   log_level: info
+   log_level_replica: info
++# STUDY: 模型结构、计算 dtype 与 kernel 选项由 Nanotron 读取；C、Hq、Hkv 决定 Dh 和 GQA 分组。
+ model:
+   ddp_bucket_cap_mb: 50
+   dtype: bfloat16
+@@ -504,6 +508,7 @@ model:
+     _attn_implementation: flash_attention_2
+     _fused_rms_norm: true
+     _fused_rotary_emb: true
++    # STUDY: 训练序列可以拼入多篇文档。mask 限制跨文档可见性，同时保持自回归因果约束。
+     _use_doc_masking: true
+     _use_qkv_packed: true
+     attention_bias: false
+@@ -519,6 +524,7 @@ model:
+     moe_config: null
+     num_attention_heads: 16
+     num_hidden_layers: 36
++    # STUDY: SmolLM3 用 Hq=16、Hkv=4，每个 KV 头服务 4 个 Q 头；hidden_size=2048 时 Dh=128。
+     num_key_value_heads: 4
+     pad_token_id: null
+     pretraining_tp: 2
+@@ -532,7 +538,9 @@ model:
+     vocab_size: 128256
+     z_loss_coefficient: 1.0e-05
+     z_loss_enabled: false
++    # STUDY: SmolLM3 每第四层采用 NoPE；其余层保留 RoPE。
+     no_rope_layer: 4
++# STUDY: 配置 AdamW、学习率 schedule、梯度裁剪和权重衰减；Nanotron 执行实际参数更新。
+ optimizer:
+   accumulate_grad_in_fp32: true
+   clip_grad: 1.0
+@@ -554,6 +562,7 @@ optimizer:
+   weight_decay_exclude_named_params:
+   - .*token_embedding.*
+   zero_stage: 0
++# STUDY: dp 分摊样本，tp 分片层内张量，pp 切分层。全局 token 数取数据并行副本数。
+ parallelism:
+   context_parallel_size: 1
+   dp: 192
+@@ -580,6 +589,7 @@ tokenizer:
+ metrics_logging:
+   log_level: 1
+   log_detail_interval: 200
++# STUDY: 每更新步名义 token 数 = sequence_length × micro_batch_size × batch_accumulation_per_replica × dp。
+ tokens:
+   batch_accumulation_per_replica: 1
+   limit_test_batches: 0
+diff --git a/tools/smollm_local_inference/llama-cpp-python.py b/tools/smollm_local_inference/llama-cpp-python.py
+index eb8dce09cf717fdc4d57ff6a3653327b44bda618..2507d3eb068557c7e575d73620a3e4dcc8dfbc54 100644
+--- a/tools/smollm_local_inference/llama-cpp-python.py
++++ b/tools/smollm_local_inference/llama-cpp-python.py
+@@ -1,3 +1,4 @@
++# STUDY: 本地 GGUF 推理示例。加载量化 checkpoint，对原始提示做 completion，结果包含 echo 的 prompt 和生成文本。
+ from llama_cpp import Llama
+ 
+ llm = Llama.from_pretrained(
+@@ -6,6 +7,7 @@ llm = Llama.from_pretrained(
+     verbose=False
+ )
+ 
++# STUDY: 最多生成 32 token，若先匹配到 stop 字符串则结束。生成由 llama.cpp backend 执行。
+ output = llm(
+       "Q: Name the planets in the solar system? A: ", # Prompt
+       max_tokens=32, # Generate up to 32 tokens, set to None to generate up to the end of the context window
+diff --git a/tools/smollm_local_inference/mlc.py b/tools/smollm_local_inference/mlc.py
+index fec20b6bd97a6807694bfd6b1b4f19cff28974b1..d8bf8a573bf3f65f4514f8b73b03268d164ef8b4 100644
+--- a/tools/smollm_local_inference/mlc.py
++++ b/tools/smollm_local_inference/mlc.py
+@@ -1,3 +1,4 @@
++# STUDY: MLC 文本流式推理示例。用 messages 调用引擎，按 delta 追加内容，响应结束后释放引擎。
+ from mlc_llm import MLCEngine
+ 
+ # Create engine
+@@ -5,6 +6,7 @@ model = "HF://mlc-ai/SmolLM2-1.7B-Instruct-q0f16-MLC"
+ engine = MLCEngine(model)
+ 
+ # Run chat completion in OpenAI API.
++# STUDY: 每个响应是结果增量；逐块输出而非等待整个回复。
+ for response in engine.chat.completions.create(
+     messages=[{"role": "user", "content": "What is the meaning of life?"}],
+     model=model,
+diff --git a/tools/smollm_local_inference/mlx.py b/tools/smollm_local_inference/mlx.py
+index 6714ba8fc4a59c5ecef0e4350c11de3ef6e1ed6d..ba6b22ec5c986324fca334343507b9c83415c988 100644
+--- a/tools/smollm_local_inference/mlx.py
++++ b/tools/smollm_local_inference/mlx.py
+@@ -1,3 +1,4 @@
++# STUDY: Apple MLX 文本推理示例。加载 MLX 格式权重及 tokenizer 后把对话渲染为生成提示。
+ from mlx_lm import load, generate
+ 
+ model, tokenizer = load("HuggingFaceTB/SmolLM2-1.7B-Instruct-Q8-mlx")
+@@ -5,6 +6,7 @@ model, tokenizer = load("HuggingFaceTB/SmolLM2-1.7B-Instruct-Q8-mlx")
+ prompt = "Hello"
+ 
+ messages = [{"role": "user", "content": prompt}]
++# STUDY: 附加 assistant 开始标记，由 generate 接手续写选择。模板来自同一个 checkpoint 的 tokenizer。
+ prompt = tokenizer.apply_chat_template(
+     messages, tokenize=False, add_generation_prompt=True
+ )

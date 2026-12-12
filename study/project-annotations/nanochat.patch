@@ -1,0 +1,1061 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d7180464e0ca673de428065ee11c518c6401d40
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,22 @@
++# nanochat 源码学习指南
++
++基于 karpathy/nanochat 的 `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`。许可证和上游运行说明见 [LICENSE](LICENSE) 与 [README](README.md)。中文 `# STUDY:` 注释覆盖该版本的 36 个受 Git 管理的 Python 文件，核心张量操作结合实际调用链阅读。
++
++| 阶段 | 入口 | 跟踪的数据 |
++|---|---|---|
++| 数据与词表 | [nanochat.dataset](nanochat/dataset.py)、[tok_train](scripts/tok_train.py) | 分片、row group、文本流、BPE、特殊 token 与 token 字节数 |
++| 预训练 | [base_train](scripts/base_train.py)、[dataloader](nanochat/dataloader.py)、[GPT](nanochat/gpt.py) | 局部 [B,T] 输入与目标、全局更新 token 数、loss、梯度、优化状态 |
++| 指令微调 | [chat_sft](scripts/chat_sft.py)、[render_conversation](nanochat/tokenizer.py) | 对话格式、监督掩码、目标 -1 和验证 loss |
++| 强化学习 | [chat_rl](scripts/chat_rl.py)、[GSM8K](tasks/gsm8k.py) | 同题多样本、组内中心化优势、有效 token log-prob 和 pass@k |
++| 推理 | [chat_cli](scripts/chat_cli.py)、[Engine](nanochat/engine.py)、[Attention](nanochat/flash_attention.py) | prefill、每层 KV、缓存位置、decode、采样状态 |
++| 评估 | [base_eval](scripts/base_eval.py)、[chat_eval](scripts/chat_eval.py) | bits per byte、CORE、分类和生成式任务分数 |
++
++```text
++Parquet → rank 分片 → BOS best-fit → [B,T] token/target → GPT.forward → CE
++        → micro-batch backward → MuonAdamW.step → 参数 / optimizer 分片 / 数据游标
++checkpoint → Engine.generate → 单行 prefill → 多行 KV → decode → token / mask
++```
++
++建议从 Attention 的 [B,T,H,Dh] 布局入手。取 Q 长度 2、K 长度 5，手算窗口 1 下的可见列，再对照 `_sdpa_attention` 和 `tests/test_attention_fallback.py`。阅读优化器时分别跟踪小参数的 all-reduce 与矩阵堆栈的 reduce-scatter / all-gather，明确 rank 同步发生在哪一阶段。
++
++运行环境按上游 `pyproject.toml` 选择 CPU 或 CUDA extra。CPU 验证可从 `tests/test_engine.py` 与 SDPA 用例开始，避免下载模型或语料。FA3、FP8、多 rank 和正式训练各有对应设备和数据要求。
+diff --git a/dev/repackage_data_reference.py b/dev/repackage_data_reference.py
+index f2bb6c9c48e56624cf707a22034b82c646c862d7..db1cd79bba90c9a03fc845d75f30c0d8a293d4ef 100644
+--- a/dev/repackage_data_reference.py
++++ b/dev/repackage_data_reference.py
+@@ -1,3 +1,4 @@
++# STUDY: 离线重新打包预训练数据分片的参考脚本，作为数据发布流程的说明和实现入口。
+ """
+ Repackage a given dataset into simple parquet shards:
+ 
+diff --git a/nanochat/__init__.py b/nanochat/__init__.py
+index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..ead4649dcf12e0599bc4be5caa619c087e532b38 100644
+--- a/nanochat/__init__.py
++++ b/nanochat/__init__.py
+@@ -0,0 +1 @@
++# STUDY: 包入口刻意留空，由 scripts 显式导入模型、tokenizer、训练和推理组件。
+diff --git a/nanochat/checkpoint_manager.py b/nanochat/checkpoint_manager.py
+index bafcdeec05b7965fd194dbab5295ce7965ff8099..0382deb78e1fbbb06eb0bdd84432f4f1f310e476 100644
+--- a/nanochat/checkpoint_manager.py
++++ b/nanochat/checkpoint_manager.py
+@@ -1,3 +1,4 @@
++# STUDY: 训练入口写模型、optimizer 与元信息，生成入口通过 build_model 重建模型和 tokenizer；optimizer 状态按 rank 存放。
+ """
+ Utilities for saving and loading model/optim/state checkpoints.
+ """
+@@ -38,6 +39,7 @@ def _patch_missing_keys(model_data, model_config):
+         model_data["x0_lambdas"] = torch.zeros(n_layer)
+         log0(f"Patching missing x0_lambdas in model data to 0.0")
+ 
++# STUDY: 全局模型和元信息由 rank 0 保存，每 rank 的 optimizer 分片可独立落盘。step 用于绑定文件组。
+ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
+     if rank == 0:
+         os.makedirs(checkpoint_dir, exist_ok=True)
+@@ -57,6 +59,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
+         torch.save(optimizer_data, optimizer_path)
+         logger.info(f"Saved optimizer state to: {optimizer_path}")
+ 
++# STUDY: 按 step 与 rank 选取模型、元信息和可选 optimizer 状态，读取错误交给上层处理。
+ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
+     # Load the model state
+     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
+@@ -73,6 +76,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
+     return model_data, optimizer_data, meta_data
+ 
+ 
++# STUDY: 使用 checkpoint 元信息重建结构，补齐旧版缺少的配置和权重键，按 phase 切换模型模式。
+ def build_model(checkpoint_dir, step, device, phase):
+     """
+     A bunch of repetitive code to build a model from a given checkpoint.
+diff --git a/nanochat/common.py b/nanochat/common.py
+index 1310ddf2986f9b541b677c155603201ca61f6743..f6db6217b6ea434d84070f14ea547ac8e265906e 100644
+--- a/nanochat/common.py
++++ b/nanochat/common.py
+@@ -1,3 +1,4 @@
++# STUDY: 入口共享的设备、计算 dtype、分布式初始化和日志。设备能力探测发生在调用初始化或确定计算 dtype 时。
+ """
+ Common utilities for nanochat.
+ """
+@@ -79,6 +80,7 @@ def get_base_dir():
+     os.makedirs(nanochat_dir, exist_ok=True)
+     return nanochat_dir
+ 
++# STUDY: 按目标文件加锁，避免多个 rank 同时重复下载和处理同一路径。调用方用缓存目录保存数据或评测资料。
+ def download_file_with_lock(url, filename, postprocess_fn=None):
+     """
+     Downloads a file from a URL to a local path in the base directory.
+@@ -171,6 +173,7 @@ def autodetect_device_type():
+     print0(f"Autodetected device type: {device_type}")
+     return device_type
+ 
++# STUDY: 分布式 CUDA 从环境读取 rank 并绑定本地设备、初始化组；单进程可按上游入口选择 CPU/MPS/CUDA。
+ def compute_init(device_type="cuda"): # cuda|cpu|mps
+     """Basic initialization that we keep doing over and over, so make common."""
+ 
+diff --git a/nanochat/core_eval.py b/nanochat/core_eval.py
+index f3c9a9f1f0f7e99abbe83d380913d07a3c0429ad..30daac187ce952be7877e203ddd785878cbc015d 100644
+--- a/nanochat/core_eval.py
++++ b/nanochat/core_eval.py
+@@ -1,3 +1,4 @@
++# STUDY: 基础模型 CORE 评估，渲染 prompt、为每个选项或续写计算 token 损失并按任务元数据聚合。
+ """
+ Functions for evaluating the CORE metric, as described in the DCLM paper.
+ https://arxiv.org/abs/2406.11794
+@@ -142,6 +143,7 @@ def batch_sequences_lm(tokenizer, prompts):
+ 
+ 
+ @torch.no_grad()
++# STUDY: 给入 [B,T]，返回同形 loss 与 argmax。用 roll 构造下一位置的标签，末位置置 NaN 防止环回首 token 被计入。
+ def forward_model(model, input_ids):
+     """
+     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
+@@ -241,6 +243,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+     return is_correct
+ 
+ 
++# STUDY: 按 rank 分担样例评估，将每个样例的正确性汇总为任务均值。
+ def evaluate_task(model, tokenizer, data, device, task_meta):
+     """
+     This function is responsible for evaluating one task across many examples.
+diff --git a/nanochat/dataloader.py b/nanochat/dataloader.py
+index 4cb227966c98febd72b4da27b5c1a6605ce8eb55..1d7804bcbd67ee525a53f9be4f79e27b6cf45092 100644
+--- a/nanochat/dataloader.py
++++ b/nanochat/dataloader.py
+@@ -1,3 +1,4 @@
++# STUDY: 预训练 loader 将 Parquet 文档流转换成模型需要的 x、y。按 rank 分片，从读盘位置恢复，输出使用复用的缓冲区。
+ """
+ Distributed dataloaders for pretraining.
+ 
+@@ -22,6 +23,7 @@ import pyarrow.parquet as pq
+ from nanochat.common import get_dist_info
+ from nanochat.dataset import list_parquet_files
+ 
++# STUDY: 无限轮询 split 对应 Parquet row groups，按 rank 读取不同 row group；恢复从已保存文件和行组位置推算下一分片。
+ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+     """
+     Infinite iterator over document batches (list of text strings) from parquet files.
+@@ -71,6 +73,7 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+         epoch += 1
+ 
+ 
++# STUDY: 每 rank 构造 B 行、每行 T+1 token；以 BOS 分隔文档并按剩余空间 best-fit，返回该 rank 的 [B,T] x/y 和数据游标。
+ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
+     tokenizer, B, T, split,
+     tokenizer_threads=4, tokenizer_batch_size=128,
+@@ -130,6 +133,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                 remaining = row_capacity - pos
+ 
+                 # Find largest doc that fits entirely
++                # STUDY: 在缓冲区选能完整放下的最长文档；若都放不下则截取最短候选的前缀。长度约束使每行填满。
+                 best_idx = -1
+                 best_len = 0
+                 for i, doc in enumerate(doc_buffer):
+@@ -151,6 +155,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                     pos += remaining
+ 
+         # Copy to pinned CPU buffer, then single HtoD transfer
++        # STUDY: 同一行前 T 个 token 做输入，后 T 个做目标。例如 [BOS,a,b] 得到 [BOS,a]→[a,b]。一次合并 HtoD 复制，下次迭代会覆写缓冲内容。
+         cpu_inputs.copy_(row_buffer[:, :-1])
+         cpu_targets.copy_(row_buffer[:, 1:])
+ 
+diff --git a/nanochat/dataset.py b/nanochat/dataset.py
+index fffe722ef17ccff47d3117e69dd13a1dce9b0167..8e211fd06f0e952e5fafe59109a05ed89d8f26a4 100644
+--- a/nanochat/dataset.py
++++ b/nanochat/dataset.py
+@@ -1,3 +1,4 @@
++# STUDY: 数据层管理本地 Parquet 分片，供 tokenizer 训练和预训练读取。下载入口与只读迭代器分开。
+ """
+ The base/pretraining dataset is a set of parquet files.
+ This file contains utilities for:
+@@ -29,6 +30,7 @@ DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
+ # -----------------------------------------------------------------------------
+ # These functions are useful utilities to other modules, can/should be imported
+ 
++# STUDY: 枚举当前数据目录的 Parquet 文件并排序，调用方据此选择 train/val。
+ def list_parquet_files(data_dir=None, warn_on_legacy=False):
+     """ Looks into a data dir and returns full paths to all parquet files. """
+     data_dir = DATA_DIR if data_dir is None else data_dir
+@@ -64,6 +66,7 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
+     parquet_paths = [os.path.join(data_dir, f) for f in parquet_files]
+     return parquet_paths
+ 
++# STUDY: 按 split 和 start/step 遍历指定文件子序列，逐行组给出文本批，避免一次读入整个数据集。
+ def parquets_iter_batched(split, start=0, step=1):
+     """
+     Iterate through the dataset, in batches of underlying row_groups for efficiency.
+diff --git a/nanochat/engine.py b/nanochat/engine.py
+index 9680d830fa8ebcd5d365482dc85eaec576757997..380da248f1be7b2c015c46bbf67e871a73919701 100644
+--- a/nanochat/engine.py
++++ b/nanochat/engine.py
+@@ -1,3 +1,4 @@
++# STUDY: 生成引擎由 CLI、RL rollout 和评测复用。一次 prefill，复制有效缓存后批量 decode，逐行维护终止和生成 token 掩码。
+ """
+ Engine for efficient inference of our models.
+ 
+@@ -79,6 +80,7 @@ def use_calculator(expr):
+     return eval_with_timeout(expr)
+ 
+ # -----------------------------------------------------------------------------
++# STUDY: 缓存实体是 [L,B,Tmax,Hkv,Dh]，每层切片是视图。另用设备上的 int32 [B] 记录已消费的位置；分配量约为 2×L×B×Tmax×Hkv×Dh×元素字节数。
+ class KVCache:
+     """
+     KV Cache designed for Flash Attention 3's flash_attn_with_kvcache API.
+@@ -103,6 +105,7 @@ class KVCache:
+         # Previous token's normalized embedding for smear (set by model forward pass)
+         self.prev_embedding = None
+ 
++    # STUDY: 清零逻辑长度，丢弃上一 token 的 embedding；缓存张量继续复用，旧值在有效长度之外。
+     def reset(self):
+         """Reset cache to empty state."""
+         self.cache_seqlens.zero_()
+@@ -120,6 +123,7 @@ class KVCache:
+         """Advance the cache position by num_tokens."""
+         self.cache_seqlens += num_tokens
+ 
++    # STUDY: 把单行 prompt 的已用 KV 前缀广播复制到多个样本行。目的缓存需为空且层数、头数、维度和容量匹配。
+     def prefill(self, other):
+         """
+         Copy cached KV from another cache into this one.
+@@ -138,6 +142,7 @@ class KVCache:
+ 
+ # -----------------------------------------------------------------------------
+ @torch.inference_mode()
++# STUDY: 输入 [B,V] 输出 [B,1]。temperature=0 直接 argmax；top-k 分支在候选子集采样后用 gather 映射回全词表 id。
+ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
+     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
+     assert temperature >= 0.0, "temperature must be non-negative"
+@@ -157,6 +162,7 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
+ 
+ # -----------------------------------------------------------------------------
+ 
++# STUDY: 同一批次里每条生成序列维护独立 token 历史、待填入 token 和结束状态；批内仍按同一位置推进。
+ class RowState:
+     # Per-row state tracking during generation
+     def __init__(self, current_tokens=None):
+@@ -173,6 +179,7 @@ class Engine:
+         self.tokenizer = tokenizer # needed for tool use
+ 
+     @torch.inference_mode()
++    # STUDY: 输入非空 prompt id 列表，逐步 yield 每行 token 和来源掩码。运行于 inference_mode，模型参数不参与梯度。
+     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
+         """Same as generate, but does single prefill and then clones the KV cache."""
+         assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
+@@ -203,6 +210,7 @@ class Engine:
+         )
+         ids = torch.tensor([tokens], dtype=torch.long, device=device)
+         logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
++        # STUDY: prefill 仅最后一位置预测后续 token。expand 共享只读 logits 视图，独立随机样本在后续采样操作产生。
+         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
+ 
+         # 2) Replicate the KV cache for each sample/row
+@@ -214,6 +222,7 @@ class Engine:
+             dtype=dtype,
+             **kv_model_kwargs,
+         )
++        # STUDY: 为并行 completions 复制 prompt cache，再释放单行缓存。缓存上限按 prompt+生成预算或模型配置分配。
+         kv_cache_decode.prefill(kv_cache_prefill)
+         del kv_cache_prefill # no need to keep this memory around
+ 
+@@ -274,6 +283,7 @@ class Engine:
+             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
+             logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
+ 
++    # STUDY: 收集流式输出并丢弃完成行的后续占位；返回每个样本的序列及对应逐 token 掩码，供 RL 屏蔽非采样 token。
+     def generate_batch(self, tokens, num_samples=1, **kwargs):
+         """
+         Non-streaming batch generation that just returns the final token sequences.
+diff --git a/nanochat/execution.py b/nanochat/execution.py
+index e6e93685b7996dfbd54ea494c2cfcf6ad44d9c2c..595d5b5ced0283daf9f0ec05be2b729a047f7d28 100644
+--- a/nanochat/execution.py
++++ b/nanochat/execution.py
+@@ -1,3 +1,4 @@
++# STUDY: HumanEval 使用的隔离执行辅助。父进程收集结果并管理超时，使用临时目录。安全边界见文件原始说明。
+ """
+ Sandboxed execution utilities for running Python code that comes out of an LLM.
+ Inspired by the OpenAI HumanEval code:
+diff --git a/nanochat/flash_attention.py b/nanochat/flash_attention.py
+index 7412b91a7bbbe4ad81bd022621459ff246bbdc86..bfa1102a3f3e30b20b2bb33f686d31c254a8aaa5 100644
+--- a/nanochat/flash_attention.py
++++ b/nanochat/flash_attention.py
+@@ -1,3 +1,4 @@
++# STUDY: 统一 FA3 与 PyTorch SDPA 的训练、缓存推理入口。外层用 [B,T,H,Dh]，SDPA 内部使用 [B,H,T,Dh]。
+ """
+ Unified Flash Attention interface with automatic FA3/SDPA switching.
+ 
+@@ -53,6 +54,7 @@ HAS_FA3 = _fa3 is not None
+ _override_impl = None
+ 
+ 
++# STUDY: 在设备能力、BF16 和加载结果允许时使用 FA3。具体后端判断保留在上游实现，测试可以显式指定路径。
+ def _resolve_use_fa3():
+     """Decide once whether to use FA3, based on availability, override, and dtype."""
+     if _override_impl == 'fa3':
+@@ -74,6 +76,7 @@ USE_FA3 = _resolve_use_fa3()
+ # =============================================================================
+ # SDPA helpers
+ # =============================================================================
++# STUDY: 同长全上下文走 is_causal；单 token 已是最晚位置，可以直接读有效 K/V。分块 decode 用显式偏移 mask。
+ def _sdpa_attention(q, k, v, window_size, enable_gqa):
+     """
+     SDPA attention with sliding window support.
+@@ -99,6 +102,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
+     # Need explicit mask for sliding window/chunk inference
+     device = q.device
+     # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
++    # STUDY: 例：Tk=5、Tq=2 时，查询行对应绝对位置 3、4。mask 为 [2,5]，True 表示可见，广播到 batch 和 head；窗口 N 最多保留 N+1 个位置（含当前）。
+     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
+     col_idx = torch.arange(Tk, device=device).unsqueeze(0)
+     mask = col_idx <= row_idx
+@@ -112,6 +116,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
+ # =============================================================================
+ # Public API: Same interface as FA3
+ # =============================================================================
++# STUDY: 训练入口透传 FA3 参数；SDPA 分支使用内部因果逻辑，当前 GPT 调用总是传 causal=True。
+ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+     """
+     Flash Attention for training (no KV cache).
+@@ -131,11 +136,13 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+     q = q.transpose(1, 2)
+     k = k.transpose(1, 2)
+     v = v.transpose(1, 2)
++    # STUDY: transpose 交换 T/H，通常只改 stride。Hq 与 Hkv 不等时启用 SDPA GQA，避免在本函数显式重复 KV。
+     enable_gqa = q.size(1) != k.size(1)
+     y = _sdpa_attention(q, k, v, window_size, enable_gqa)
+     return y.transpose(1, 2)  # back to (B, T, H, D)
+ 
+ 
++# STUDY: 推理入口写入预分配 K/V 并返回当前查询输出。SDPA 使用第一行长度作为整个 batch 的起始位置，要求各行同步推进。
+ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
+                             causal=False, window_size=(-1, -1)):
+     """
+@@ -170,6 +177,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
+         v_cache[:, pos:pos+T_new, :, :] = v
+ 
+     # Get full cache up to current position + new tokens
++    # STUDY: 只读已写入前缀，未写满的容量不进入 softmax；cache_seqlens 的推进由模型最后一层负责。
+     end_pos = pos + T_new
+     k_full = k_cache[:, :end_pos, :, :]
+     v_full = v_cache[:, :end_pos, :, :]
+diff --git a/nanochat/fp8.py b/nanochat/fp8.py
+index f9bf8d53b1aed9ec9bfc55a84c6d22c8c2c1d0de..21edb64610164904be0a08015ad0eef177865bed 100644
+--- a/nanochat/fp8.py
++++ b/nanochat/fp8.py
+@@ -1,3 +1,4 @@
++# STUDY: FP8 训练的可选线性层替换，前向及两个反向 matmul 都显式量化操作数。CUDA 设备和 _scaled_mm 支持决定实际可用性。
+ """Minimal FP8 training for nanochat — tensorwise dynamic scaling only.
+ 
+ Drop-in replacement for torchao's Float8Linear (~2000 lines) with ~150 lines.
+@@ -79,6 +80,7 @@ EPS = 1e-12
+ 
+ 
+ @torch.no_grad()
++# STUDY: 依据张量绝对值最大值生成每张量一个 scale，在可表示范围内裁剪并返回量化结果和反量化系数。
+ def _to_fp8(x, fp8_dtype):
+     """Dynamically quantize a tensor to FP8 using tensorwise scaling.
+ 
+@@ -122,6 +124,7 @@ def _to_col_major(x):
+ # dynamo won't try to decompose it into smaller ops. See the module docstring
+ # for how this differs from torchao's tensor subclass approach.
+ @torch._dynamo.allow_in_graph
++# STUDY: 自定义梯度规则，保存反向所需张量。权重梯度与输入梯度分别由两个缩放矩阵乘给出。
+ class _Float8Matmul(torch.autograd.Function):
+     """Custom autograd for the three FP8 GEMMs of a Linear layer.
+ 
+@@ -240,6 +243,7 @@ class Float8LinearConfig:
+         return Float8LinearConfig()
+ 
+ 
++# STUDY: 递归替换符合筛选条件的线性层。模块拓扑与参数供上游训练循环继续使用。
+ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
+     """Replace nn.Linear layers with Float8Linear throughout a module.
+ 
+diff --git a/nanochat/gpt.py b/nanochat/gpt.py
+index 1e89378b1ae4fcba97462960b5a11695b1fe6a8e..a2ca5f3f06fd0ca2d4c35744f905fb97f4be702f 100644
+--- a/nanochat/gpt.py
++++ b/nanochat/gpt.py
+@@ -1,3 +1,5 @@
++# STUDY: GPT 主链路，训练由 scripts/base_train.py 和 chat_sft.py 调用，批量生成由 engine.py 调用。
++# STUDY: B=批大小，T=本轮 token 数，C=残差流维度，Hq/Hkv=Q/KV 头数，Dh=C/Hq。激活走 COMPUTE_DTYPE，末端 logits 和损失计算转 FP32。
+ """
+ GPT model (rewrite, a lot simpler)
+ Notable features:
+@@ -26,6 +28,7 @@ from nanochat.optim import MuonAdamW
+ from nanochat.flash_attention import flash_attn
+ 
+ @dataclass
++# STUDY: 记录词表、上下文、层数、Q/KV 头数和窗口模式。checkpoint 重建必须匹配这些结构参数。
+ class GPTConfig:
+     sequence_len: int = 2048
+     vocab_size: int = 32768
+@@ -39,9 +42,11 @@ class GPTConfig:
+     window_pattern: str = "SSSL"
+ 
+ 
++# STUDY: 对末轴做无学习参数的 RMSNorm，缩放因子取 1/sqrt(mean(x²)+eps)，shape 不变。
+ def norm(x):
+     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
+ 
++# STUDY: 参数保留原 dtype；forward 在 matmul 入口把权重转成输入 dtype，梯度仍回到原参数。
+ class Linear(nn.Linear):
+     """nn.Linear that casts weights to match input dtype in forward.
+     Replaces autocast: master weights stay fp32 for optimizer precision,
+@@ -50,10 +55,12 @@ class Linear(nn.Linear):
+         return F.linear(x, self.weight.to(dtype=x.dtype))
+ 
+ 
++# STUDY: 按层索引奇偶选择 value embedding，奇偶性取最后一层，保证最后层总启用。
+ def has_ve(layer_idx, n_layer):
+     """Returns True if GPT layer should have Value Embedding (alternating, last layer always included)."""
+     return layer_idx % 2 == (n_layer - 1) % 2
+ 
++# STUDY: 把 Dh 切成两个半部并配对旋转，cos/sin 为 [1,T,1,Dh/2]，沿 batch 与 head 广播。这里用 -θ 约定，与既有 checkpoint 保持一致。
+ def apply_rotary_emb(x, cos, sin):
+     # note: this rotates by -theta, the transpose of the textbook convention. Functionally
+     # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
+@@ -64,6 +71,7 @@ def apply_rotary_emb(x, cos, sin):
+     y2 = x1 * (-sin) + x2 * cos
+     return torch.cat([y1, y2], 3)
+ 
++# STUDY: 每个 KV 头服务 Hq/Hkv 个 Q 头（GQA），构造时检查整除。训练与 decode 返回 [B,T,C]，decode 就地更新本层缓存。
+ class CausalSelfAttention(nn.Module):
+     def __init__(self, config, layer_idx):
+         super().__init__()
+@@ -86,6 +94,7 @@ class CausalSelfAttention(nn.Module):
+ 
+         # Project the input to get queries, keys, and values
+         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
++        # STUDY: 线性投影分配输出，view 将末轴拆成头轴与 Dh，交给 FA3 使用 [B,T,H,Dh]；Q 和 KV 的 H 可以不同。
+         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+         k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+@@ -93,12 +102,14 @@ class CausalSelfAttention(nn.Module):
+         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
+         if ve is not None:
+             ve = ve.view(B, T, self.n_kv_head, self.head_dim)
++            # STUDY: 每 token 每 KV 头生成一个 (0,3) 门值，再扩成 [B,T,Hkv,1]，对该头的 Dh 个 value 分量共享系数。
+             gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
+             v = v + gate.unsqueeze(-1) * ve
+ 
+         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
+         cos, sin = cos_sin
+         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
++        # STUDY: RoPE 只作用于 Q/K。按 Dh 归一化后各乘 1.2，点积整体多一个 1.2² 系数，V 保持门控后的值。
+         q, k = norm(q), norm(k) # QK norm
+         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
+         k = k * 1.2
+@@ -119,15 +130,18 @@ class CausalSelfAttention(nn.Module):
+                 window_size=window_size,
+             )
+             # Advance position after last layer processes
++            # STUDY: 所有层必须以相同起始位置写 K/V；只在末层写完后推进 T，避免每层缓存错位。
+             if self.layer_idx == kv_cache.n_layers - 1:
+                 kv_cache.advance(T)
+ 
+         # Re-assemble the heads and project back to residual stream
++        # STUDY: 注意力输出有 Hq 个头。先保证连续布局再合并，若前一步转置产生非连续视图，这里会复制。
+         y = y.contiguous().view(B, T, -1)
+         y = self.c_proj(y)
+         return y
+ 
+ 
++# STUDY: 逐 token 的前馈分支。线性扩张后用平方 ReLU，再投影回 C；token 间的信息交换由 Attention 负责。
+ class MLP(nn.Module):
+     def __init__(self, config):
+         super().__init__()
+@@ -141,6 +155,7 @@ class MLP(nn.Module):
+         return x
+ 
+ 
++# STUDY: PreNorm 残差块，依次执行注意力与 MLP。两次残差相加都要求分支输出与 [B,T,C] 一致。
+ class Block(nn.Module):
+     def __init__(self, config, layer_idx):
+         super().__init__()
+@@ -153,6 +168,7 @@ class Block(nn.Module):
+         return x
+ 
+ 
++# STUDY: 持有 token embedding、层堆栈、LM head、RoPE 表和各层标量；缓存由推理调用方传入。
+ class GPT(nn.Module):
+     def __init__(self, config, pad_vocab_size_to=64):
+         """
+@@ -201,6 +217,7 @@ class GPT(nn.Module):
+         self.register_buffer("sin", sin, persistent=False)
+ 
+     @torch.no_grad()
++    # STUDY: 显式初始化模型，并准备计算 dtype 的 RoPE 表。meta device 构建后的未分配参数需要先由调用方物化。
+     def init_weights(self):
+         """
+         Initialize the full model in this one function for maximum clarity.
+@@ -267,6 +284,7 @@ class GPT(nn.Module):
+             for ve in self.value_embeds.values():
+                 ve.to(dtype=COMPUTE_DTYPE)
+ 
++    # STUDY: 用位置索引与逆频率的外积生成角度，从 FP32 计算 sin/cos 后转换到计算 dtype。
+     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
+         # TODO: bump base theta more? e.g. 100K is more common more recently
+         # autodetect the device from model embeddings
+@@ -284,6 +302,7 @@ class GPT(nn.Module):
+         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
+         return cos, sin
+ 
++    # STUDY: 把配置模式映射到逐层左窗口，最终层使用完整上下文。左窗口交由 Attention backend 执行。
+     def _compute_window_sizes(self, config):
+         """
+         Compute per-layer window sizes for sliding window attention.
+@@ -416,6 +435,7 @@ class GPT(nn.Module):
+             'total': total,
+         }
+ 
++    # STUDY: 按 embedding、输出层、矩阵、标量等用途分组，并为不同组设学习率。二维主干矩阵交给 Muon，其余指定组交给 AdamW。
+     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
+         model_dim = self.config.n_embd
+ 
+@@ -456,6 +476,7 @@ class GPT(nn.Module):
+             group["initial_lr"] = group["lr"]
+         return optimizer
+ 
++    # STUDY: idx 和可选 targets 形状为 [B,T]，targets 已由 loader 位移。带 targets 返回 CE，推理返回 [B,T,V]；传入 KVCache 时会更新状态。
+     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+         B, T = idx.size()
+ 
+@@ -464,6 +485,7 @@ class GPT(nn.Module):
+         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
+         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
+         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
++        # STUDY: decode 的位置由已缓存长度决定，不能因本轮 T=1 就退回位置 0。输入、位置表与缓存要匹配设备。
+         T0 = 0 if kv_cache is None else kv_cache.get_pos()
+         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+ 
+@@ -480,6 +502,7 @@ class GPT(nn.Module):
+             x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+         else:
+             # KV cache inference: read prev embedding from cache, store current for next step
++            # STUDY: 单 token decode 用上轮缓存的归一化 embedding 重建相邻 token 混合；缓存的是本轮 smear 前最后一个 embedding。
+             x_pre_smear = kv_cache.prev_embedding
+             kv_cache.prev_embedding = x[:, -1:, :]
+             if T > 1:
+@@ -496,6 +519,7 @@ class GPT(nn.Module):
+         n_layer = self.config.n_layer
+         backout_layer = n_layer // 2  # cache at halfway point
+         x_backout = None
++        # STUDY: 每层在当前残差上混入初始 embedding，部分层另取同一 token 的 value embedding。中层残差出栈前由可训练标量调节扣除。
+         for i, block in enumerate(self.transformer.h):
+             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+@@ -510,6 +534,7 @@ class GPT(nn.Module):
+         # Forward the lm_head (compute logits)
+         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
+         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
++        # STUDY: 截掉为矩阵对齐补齐的词表列，避免非法 token 参与分母。FP32 的 tanh softcap 逐元素压缩极值。
+         logits = logits[..., :self.config.vocab_size] # slice to remove padding
+         logits = logits.float() # switch to fp32 for logit softcap and loss computation
+         logits = softcap * torch.tanh(logits / softcap) # squash the logits
+@@ -517,6 +542,7 @@ class GPT(nn.Module):
+         if targets is not None:
+             # training: given the targets, compute and return the loss
+             # TODO experiment with chunked cross-entropy?
++            # STUDY: 合并 B 和 T，在 V 轴计算 -log softmax(target)。-1 表示忽略；调用方可用 reduction=none 取得逐位置损失。
+             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+             return loss
+         else:
+@@ -524,6 +550,7 @@ class GPT(nn.Module):
+             return logits
+ 
+     @torch.inference_mode()
++    # STUDY: 教学对照用的单序列生成器，每一步重算已有前缀；批量复用 KV 缓存走 Engine。
+     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):
+         """
+         Naive autoregressive streaming inference.
+diff --git a/nanochat/loss_eval.py b/nanochat/loss_eval.py
+index 5a556e6c2c8f4409b04d3dba08f487d1fed176a5..9ecaadb4cd837c322ae7f1bf6b66cc46af164dfb 100644
+--- a/nanochat/loss_eval.py
++++ b/nanochat/loss_eval.py
+@@ -1,3 +1,4 @@
++# STUDY: 评估 bits per byte。读取预训练验证批次或 SFT 批次，统计对数损失与有效目标字节数。
+ """
+ A number of functions that help with evaluating a base model.
+ """
+@@ -6,6 +7,7 @@ import torch
+ import torch.distributed as dist
+ 
+ @torch.no_grad()
++# STUDY: 无梯度推理。对有效目标累加 nats 后除 log(2) 得 bits，再除对应 token 的字节总数，避免按 batch 简单平均。
+ def evaluate_bpb(model, batches, steps, token_bytes):
+     """
+     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
+diff --git a/nanochat/optim.py b/nanochat/optim.py
+index 45d8c01581f2548157c5ec2832a066da7d7cf812..f4e118fb40c175c254a82d14bb9e7544a354a6ea 100644
+--- a/nanochat/optim.py
++++ b/nanochat/optim.py
+@@ -1,3 +1,4 @@
++# STUDY: AdamW 和 Muon 共享一个 optimizer，单 rank 本地更新，多 rank 分步骤规约梯度、更新参数分片并重组。
+ """
+ A nice and efficient mixed AdamW/Muon Combined Optimizer.
+ Usually the embeddings and scalars go into AdamW, and the matrix parameters go into Muon.
+@@ -21,6 +22,7 @@ https://arxiv.org/abs/1711.05101
+ """
+ 
+ @torch.compile(dynamic=False, fullgraph=True)
++# STUDY: AdamW 就地更新一阶/二阶状态和参数，使用偏差修正后的矩估计与独立权重衰减。
+ def adamw_step_fused(
+     p: Tensor,              # (32768, 768) - parameter tensor
+     grad: Tensor,           # (32768, 768) - gradient, same shape as p
+@@ -109,6 +111,7 @@ polar_express_coeffs = [
+ 
+ 
+ @torch.compile(dynamic=False, fullgraph=True)
++# STUDY: 输入 [K,M,N] 的同形矩阵堆栈，执行动量、极分解迭代、方差重标定和参数更新。K 维各矩阵独立。
+ def muon_step_fused(
+     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
+     stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
+@@ -136,12 +139,14 @@ def muon_step_fused(
+     X = g.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else g
+ 
+     # MuonEq row equilibration: rescale each row to the mean row norm so the spectrum entering orthogonalization is better conditioned
++    # STUDY: 按每个矩阵的 Frobenius 范数 / sqrt(M) 得到目标行范数；逐行归约 N 轴，用 eps 处理全零行。
+     target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
+     row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
+     X = X * (target / row_norm).to(X.dtype)
+ 
+     # Polar Express orthogonalization: replace each update with the nearest orthogonal matrix
+     X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
++    # STUDY: 在较短轴上构造 Gram 矩阵。高矩阵用 XᵀX 得 [K,N,N] 并右乘，宽矩阵用 XXᵀ 得 [K,M,M] 并左乘。
+     if g.size(-2) > g.size(-1): # Tall matrix
+         for a, b, c in polar_express_coeffs[:ns_steps]:
+             A = X.mT @ X
+@@ -162,6 +167,7 @@ def muon_step_fused(
+ 
+     # Variance reduction
+     beta2 = beta2_t.to(g.dtype)
++    # STUDY: 沿选定矩阵轴取更新平方均值，在 FP32 计算方差统计；之后的归一化保持每矩阵更新的总范数。
+     v_mean = g.float().square().mean(dim=red_dim, keepdim=True)
+     red_dim_size = g.size(red_dim)
+     v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
+@@ -176,6 +182,7 @@ def muon_step_fused(
+     # Cautious weight decay + parameter update
+     lr = lr_t.to(g.dtype)
+     wd = wd_t.to(g.dtype)
++    # STUDY: 逐元素判断更新方向与权重符号是否一致，只在该条件满足的位置额外应用权重衰减。
+     mask = (g * stacked_params) >= 0
+     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+ 
+@@ -271,6 +278,7 @@ class MuonAdamW(torch.optim.Optimizer):
+         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+ 
++    # STUDY: 大参数沿第 0 轴均分，规约后每个 rank 只持一块梯度；小参数在全部 rank 保留完整规约梯度。
+     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
+         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
+         param_infos = {}
+@@ -292,6 +300,7 @@ class MuonAdamW(torch.optim.Optimizer):
+                 param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
+         return dict(param_infos=param_infos)
+ 
++    # STUDY: 堆叠同形梯度后沿矩阵编号维等分，补零仅服务于 collective 对齐，更新时仅处理真实参数。
+     def _reduce_muon(self, group: dict, world_size: int) -> dict:
+         """Launch async reduce op for Muon group. Returns info dict."""
+         params = group['params']
+@@ -426,6 +435,7 @@ class MuonAdamW(torch.optim.Optimizer):
+                 torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
+ 
+     @torch.no_grad()
++    # STUDY: 统一组织异步通信的三阶段。先发起规约，再等待当前组并更新，最后确保 all-gather 结束后继续使用权重。
+     def step(self):
+         # On a single rank (no multi-rank process group), all communication is skipped
+         if dist.is_available() and dist.is_initialized():
+diff --git a/nanochat/tokenizer.py b/nanochat/tokenizer.py
+index 36880f58dc168e45d947313739b697304a4e00ed..81ff0ae09d06cb04a4034e4469ea516cc3474e21 100644
+--- a/nanochat/tokenizer.py
++++ b/nanochat/tokenizer.py
+@@ -1,3 +1,4 @@
++# STUDY: RustBPE 拟合合并规则，tiktoken 提供运行时编码；同时定义对话边界和训练监督掩码。
+ """
+ BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken.
+ """
+@@ -31,6 +32,7 @@ import pickle
+ import rustbpe
+ import tiktoken
+ 
++# STUDY: 持有编码器与 BOS 特殊 id，通过目录中的可信 tokenizer 产物保存和恢复。
+ class RustBPETokenizer:
+     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
+ 
+@@ -39,6 +41,7 @@ class RustBPETokenizer:
+         self.bos_token_id = self.encode_special(bos_token)
+ 
+     @classmethod
++    # STUDY: 给定文本流和含特殊 token 的目标词表大小，训练普通 BPE 后为特殊 token 分配独立 id。
+     def train_from_iterator(cls, text_iterator, vocab_size):
+         # 1) train using rustbpe
+         tokenizer = rustbpe.Tokenizer()
+@@ -93,6 +96,7 @@ class RustBPETokenizer:
+     def get_bos_token_id(self):
+         return self.bos_token_id
+ 
++    # STUDY: 将字符串或字符串列表转换为对应 token id，按需为每条结果添加 prepend/append。
+     def encode(self, text, prepend=None, append=None, num_threads=8):
+         # text can be either a string or a list of strings
+ 
+@@ -137,6 +141,7 @@ class RustBPETokenizer:
+             pickle.dump(self.enc, f)
+         print(f"Saved tokenizer encoding to {pickle_path}")
+ 
++    # STUDY: 返回等长 ids/mask，mask=1 表示监督 assistant 输出。超长对话末尾被截断，送入 SFT 前由 loader 对齐下一 token。
+     def render_conversation(self, conversation, max_tokens=2048):
+         """
+         Tokenize a single Chat conversation (which we call a "doc" or "document" here).
+@@ -206,6 +211,7 @@ class RustBPETokenizer:
+                             add_tokens(python_start, 1)
+                             add_tokens(value_ids, 1)
+                             add_tokens(python_end, 1)
++                        # STUDY: 外部返回内容是后续上下文，作为模型输入可见，其目标掩码为 0。
+                         elif part["type"] == "python_output":
+                             # python output => add the tokens inside <|output_start|> and <|output_end|>
+                             # none of these tokens are supervised because the tokens come from Python at test time
+@@ -238,6 +244,7 @@ class RustBPETokenizer:
+                 tokens.append(f"{GRAY}({token_id}){RESET}")
+         return '|'.join(tokens)
+ 
++    # STUDY: 保留最后一次 assistant 开始位置作为生成提示，从任务对话中移除用于打分的参考回答。
+     def render_for_completion(self, conversation):
+         """
+         Used during Reinforcement Learning. In that setting, we want to
+diff --git a/scripts/base_eval.py b/scripts/base_eval.py
+index d9bf021c3a4fcbdf9bcba06e66205109e8cd98d2..e20e0ddf532c8fa9d23d0143a37d8c27321999c3 100644
+--- a/scripts/base_eval.py
++++ b/scripts/base_eval.py
+@@ -1,3 +1,4 @@
++# STUDY: 加载基础 checkpoint，按 CLI 选择生成样例、验证 loss 或 CORE 任务。评测资料由此入口准备。
+ """
+ Unified evaluation script for base models.
+ 
+@@ -54,6 +55,7 @@ def place_eval_bundle(file_path):
+     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
+ 
+ 
++# STUDY: 解析 CORE 配置和样例，委托 evaluate_task 逐任务打分并归约。
+ def evaluate_core(model, tokenizer, device, max_per_task=-1):
+     """
+     Evaluate a base model on the CORE benchmark.
+diff --git a/scripts/base_train.py b/scripts/base_train.py
+index d1af271a4fd70411dd844d4bc7f46a3ce068f730..12d6fcadac7abbf991f45ae6b4d3fc7f0e0af610 100644
+--- a/scripts/base_train.py
++++ b/scripts/base_train.py
+@@ -1,3 +1,4 @@
++# STUDY: 预训练入口。解析规模与设备 → 初始化/恢复 GPT、loader、optimizer → 前后向与更新 → 定期评估、保存。
+ """
+ Train model. From root directory of the project, run as:
+ 
+@@ -126,6 +127,7 @@ print0(f"Vocab size: {vocab_size:,}")
+ # -----------------------------------------------------------------------------
+ # Initialize the Model
+ 
++# STUDY: 依据 depth 派生维度和头数，在 meta device 构造模型以便先做规模估算，入口再物化参数。
+ def build_model_meta(depth):
+     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
+     # Model dim is nudged up to nearest multiple of head_dim for clean division
+@@ -327,6 +329,7 @@ if scaler is not None:
+ 
+ # -----------------------------------------------------------------------------
+ # Initialize the DataLoaders for train/val
++# STUDY: 恢复时同时取 checkpoint 中的数据游标，避免模型/optimizer 状态从中途恢复而数据从头读。
+ dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
+ train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
+@@ -407,6 +410,7 @@ else:
+ tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
+ world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
+ assert total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
++# STUDY: 全局每次前后向的 token 数为本地 B×T×world_size；全局更新批大小必须整除该量。
+ grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
+ print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
+@@ -507,6 +511,7 @@ while True:
+     # evaluate the gradient
+     synchronize()
+     t0 = time.time()
++    # STUDY: 每个 micro-batch 的 loss 按累积次数缩放后 backward，累计完再 optimizer.step。日志使用 detach 结果，FP16 路径由 scaler 处理梯度缩放。
+     for micro_step in range(grad_accum_steps):
+         loss = model(x, y)
+         train_loss = loss.detach() # for logging
+diff --git a/scripts/chat_cli.py b/scripts/chat_cli.py
+index 2bcc8aad95741869be870d178202eae64467aa40..09eee039b95bb8a8bdbee56baccf292232fa1a62 100644
+--- a/scripts/chat_cli.py
++++ b/scripts/chat_cli.py
+@@ -1,3 +1,4 @@
++# STUDY: 交互生成入口。把历史消息交给 tokenizer，Engine 流式取样，返回 assistant 回复并追加到会话。
+ """
+ New and upgraded chat mode because a lot of the code has changed since the last one.
+ 
+diff --git a/scripts/chat_eval.py b/scripts/chat_eval.py
+index 11181023ff005f9ef682590d293d4f8066b422dd..8f2751a8f2ab0d5b8f86d16f3ef206c7e12a1d66 100644
+--- a/scripts/chat_eval.py
++++ b/scripts/chat_eval.py
+@@ -1,3 +1,4 @@
++# STUDY: 评测对话 checkpoint。生成式任务用 Engine 采样，分类任务比较限定候选；任务定义负责最终判分。
+ """
+ Evaluate the Chat model.
+ All the generic code lives here, and all the evaluation-specific
+@@ -25,6 +26,7 @@ from tasks.gsm8k import GSM8K
+ # -----------------------------------------------------------------------------
+ # Generative evaluation loop (we go one problem at a time, sample, evaluate)
+ 
++# STUDY: 将参考对话切成生成提示，采样并调用任务判分函数；样例上限由 CLI 决定。
+ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
+ 
+     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+@@ -84,6 +86,7 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
+ # A lot easier because we don't have to sample. Therefore, we can actually go
+ # batches at a time and just check the logits for correct answer choices.
+ 
++# STUDY: 将选择题转成候选字母，在模型输出上比较候选 token 得分，随后调用任务判分。
+ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None):
+ 
+     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+diff --git a/scripts/chat_rl.py b/scripts/chat_rl.py
+index 91f17f51063598bd4570b12304a01dd3a7cd25c2..4e206495396ce7a10ee8f0f0e2d4b4372204bbf7 100644
+--- a/scripts/chat_rl.py
++++ b/scripts/chat_rl.py
+@@ -1,3 +1,4 @@
++# STUDY: 从微调 checkpoint 开始做在线策略梯度，以 GSM8K 自动判分为奖励，同一 prompt 采样多条答案。
+ """
+ Reinforcement learning on GSM8K via "GRPO".
+ 
+@@ -83,6 +84,7 @@ num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
+ print0(f"Calculated number of steps: {num_steps}")
+ 
+ @torch.no_grad()
++# STUDY: 各 rank 以不同样例索引作 rollout；同一题下采多个序列，填充到组内最长并返回输入、目标、奖励和优势。
+ def get_batch():
+     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
+     rank_indices = range(ddp_rank, len(train_task), ddp_world_size) # each rank is responsible for different examples in the training data
+@@ -141,12 +143,14 @@ def get_batch():
+         rewards = torch.tensor(rewards, dtype=torch.float, device=device)
+         # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
+         mu = rewards.mean()
++        # STUDY: 组内基线为平均奖励。高于组均值的样本得到正优势，全部答对或答错的组其优势为 0。
+         advantages = rewards - mu
+         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
+         yield generated_token_sequences, inputs, targets, rewards, advantages
+ 
+ # -----------------------------------------------------------------------------
+ # Simple evaluation loop for GSM8K pass@k
++# STUDY: 对选中样例生成多个答案并逐个判分，外部循环据此计算 pass@k（前 k 条至少一条正确）。
+ def run_gsm8k_eval(task, tokenizer, engine,
+     max_examples=None,
+     num_samples=1,
+@@ -263,6 +267,7 @@ for step in range(num_steps):
+             # Calculate log probabilities. Note that the loss calculates NLL = -logp, so we negate
+             logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
+             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
++            # STUDY: 逐 token log-prob 乘 [B,1] 样本优势，屏蔽位置已由上游 loss/targets 处理。负号把最大化该目标转成最小化 loss。
+             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
+             # normalize by the number of valid tokens, number of passes, and examples_per_rank
+             num_valid = (targets >= 0).sum().clamp(min=1)
+diff --git a/scripts/chat_sft.py b/scripts/chat_sft.py
+index 86a9e6fb766754513ec575e1d27c3155ba728e6c..cd6add3d8ccf33916044801073fff54e95b73275 100644
+--- a/scripts/chat_sft.py
++++ b/scripts/chat_sft.py
+@@ -1,3 +1,4 @@
++# STUDY: 对话微调入口。取预训练权重，混合对话任务，渲染监督标签，再跑梯度累积、评估和保存。
+ """
+ Supervised fine-tuning (SFT) the model.
+ Run as:
+@@ -177,6 +178,7 @@ val_dataset = TaskMixture([
+ last_step = False # we will toggle this to True when we reach the end of the training dataset
+ approx_progress = 0.0 # will go from 0 to 1 over the course of the epoch
+ current_epoch = 1 # track epoch for logging
++# STUDY: 按 rank 从任务混合中取样，构造等长行；模型只在有效的 assistant 目标 id 上求监督损失。
+ def sft_data_generator_bos_bestfit(split, buffer_size=100):
+     """
+     BOS-aligned dataloader for SFT with bestfit-pad packing.
+@@ -422,6 +424,7 @@ while True:
+     # evaluate the gradient
+     synchronize()
+     t0 = time.time()
++    # STUDY: x/y 已对齐下一 token，忽略位置交由模型的 ignore_index=-1。累积完成后仅做一次优化更新。
+     for micro_step in range(grad_accum_steps):
+         loss = model(x, y)
+         train_loss = loss.detach() # for logging
+diff --git a/scripts/infer_bench.py b/scripts/infer_bench.py
+index 0d44b81f368b0131a88097325c8b8cf1fbfb7117..a412a93faa703f63ad914ab7dc5cec10234ed286 100644
+--- a/scripts/infer_bench.py
++++ b/scripts/infer_bench.py
+@@ -1,3 +1,4 @@
++# STUDY: 测量推理性能的入口，区分 prompt prefill 与后续逐 token decode。结果受设备、批大小与上下文长度影响。
+ """
+ Inference benchmark: measure latency, throughput, memory and bandwidth
+ utilization of a trained checkpoint, sweeping over the decode batch size.
+@@ -52,6 +53,7 @@ def weight_bytes(model):
+     """Bytes of parameters as stored (each decode step reads all of them)."""
+     return sum(p.numel() * p.element_size() for p in model.parameters())
+ 
++# STUDY: 围绕真实生成循环计时，把首 token 与后续 token 分开计量；模型预热和同步由上游流程控制。
+ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
+     """Run one timed generation. Returns dict of measurements."""
+     device = engine.model.get_device()
+diff --git a/scripts/tok_eval.py b/scripts/tok_eval.py
+index 886d939ff751488c1039ced086bbecb87dd24a82..7b2eb13578bad2642dd4a8ba8c0a5723ad8ae421 100644
+--- a/scripts/tok_eval.py
++++ b/scripts/tok_eval.py
+@@ -1,3 +1,4 @@
++# STUDY: tokenizer 对照实验。在同一文本上比较多个编码器的 token 数和压缩率。
+ """
+ Evaluate compression ratio of the tokenizer.
+ """
+diff --git a/scripts/tok_train.py b/scripts/tok_train.py
+index 13d8f85d31ccfbe95abb07c66518f7592c61cd98..2e672e718c696b65df27df3a4ac81c8b14668b21 100644
+--- a/scripts/tok_train.py
++++ b/scripts/tok_train.py
+@@ -1,3 +1,4 @@
++# STUDY: 词表训练入口，流式读取训练文本并截取字符预算，输出 tokenizer 与评测所用 token 字节长度。
+ """
+ Train a tokenizer using our own BPE Tokenizer library.
+ In the style of GPT-4 tokenizer.
+@@ -25,6 +26,7 @@ print(f"vocab_size: {args.vocab_size:,}")
+ # -----------------------------------------------------------------------------
+ # Text iterator
+ 
++# STUDY: 按训练分片持续产生文本直到字符预算，采样和截断先于 BPE 拟合。
+ def text_iterator():
+     """
+     1) Flatten the batches into a single iterator
+diff --git a/tasks/arc.py b/tasks/arc.py
+index 71844dc493cbbb41aec69d91e240159e7db323a8..2ffdbcd0520d6791acc88a4e2071d87a53818eeb 100644
+--- a/tasks/arc.py
++++ b/tasks/arc.py
+@@ -1,3 +1,4 @@
++# STUDY: 科学常识选择题。样例转为带候选字母的对话，评测按正确选项比对。
+ """
+ The ARC dataset from Allen AI.
+ https://huggingface.co/datasets/allenai/ai2_arc
+diff --git a/tasks/common.py b/tasks/common.py
+index 5f89c7f9d8b837d36e0e6a1c687afb3a74d72019..45f77912c017596f032693caf61f8f8ba83fd573 100644
+--- a/tasks/common.py
++++ b/tasks/common.py
+@@ -1,3 +1,4 @@
++# STUDY: 任务协议、Hub 数据加载和数据组合。训练与评测通过统一的对话样例和任务判分接口访问具体数据集。
+ """
+ Base class for all Tasks.
+ A Task is basically a dataset of conversations, together with some
+@@ -126,6 +127,7 @@ class Task:
+         raise NotImplementedError
+ 
+ 
++# STUDY: 组合多项任务并生成样例索引映射；任务具体的标签和评分方式仍由各子类持有。
+ class TaskMixture(Task):
+     """
+     For SFT Training it becomes useful to train on a mixture of datasets.
+@@ -161,6 +163,7 @@ class TaskMixture(Task):
+         return self.tasks[task_idx][local_idx]
+ 
+ 
++# STUDY: 在同一索引空间顺序串接子任务，用累计长度定位子任务及样例索引。
+ class TaskSequence(Task):
+     """
+     For SFT Training sometimes we want to sequentially train on a list of tasks.
+diff --git a/tasks/gsm8k.py b/tasks/gsm8k.py
+index 7f80ed8294fb95059dd6d27b83e9855ed41a7575..6d7a9c0237e01de34e0d79921b2857b249d67194 100644
+--- a/tasks/gsm8k.py
++++ b/tasks/gsm8k.py
+@@ -1,3 +1,4 @@
++# STUDY: 小学数学题的对话与奖励定义。将最终数值答案提取出来用于自动评测和 RL 奖励。
+ """
+ GSM8K evaluation.
+ https://huggingface.co/datasets/openai/gsm8k
+@@ -19,6 +20,7 @@ from tasks.common import Task, load_hub_dataset
+ 
+ 
+ GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
++# STUDY: 从回答提取最终答案，根据上游格式匹配规则返回答案或缺失值。
+ def extract_answer(completion):
+     """
+     Extract the numerical answer after #### marker.
+diff --git a/tasks/humaneval.py b/tasks/humaneval.py
+index 6c8083ec0bccda4aeea0308be1c151e0a10335e5..0a7e759b42e4f5665287290d5981fdf65a0b4a49 100644
+--- a/tasks/humaneval.py
++++ b/tasks/humaneval.py
+@@ -1,3 +1,4 @@
++# STUDY: HumanEval 将函数签名和说明作为提示，用执行辅助接口检查完成的程序是否通过该题测试。运行边界见 execution.py。
+ """
+ Evaluate the Chat model on HumanEval dataset.
+ Btw this dataset is a misnomer and has nothing to do with humans.
+diff --git a/tasks/mmlu.py b/tasks/mmlu.py
+index f0d5cfbda732a695cd10691a875df964a1a1c81a..f62a6fa79136d55e5534392fee1d52f7ad99d689 100644
+--- a/tasks/mmlu.py
++++ b/tasks/mmlu.py
+@@ -1,3 +1,4 @@
++# STUDY: MMLU 多学科选择题。候选转带字母的提示，任务保存参考字母供分类评测。
+ """
+ The MMLU dataset.
+ https://huggingface.co/datasets/cais/mmlu
+diff --git a/tasks/smoltalk.py b/tasks/smoltalk.py
+index 9962ccdec23f4a43bbdb97bca861efe01b933711..5c775caad574a0b03456e20ec547f84a6ade1266 100644
+--- a/tasks/smoltalk.py
++++ b/tasks/smoltalk.py
+@@ -1,3 +1,4 @@
++# STUDY: SmolTalk 对话语料适配器，输出 messages 给 tokenizer 和 SFT loader。
+ """
+ SmolTalk by HuggingFace. Good "general" conversational dataset.
+ https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk
+diff --git a/tests/test_attention_fallback.py b/tests/test_attention_fallback.py
+index 28d3c1ed17e60621e42482d51c5dd11242974491..f9e9ee46a9f2002ddbf80c6625b12114d065531f 100644
+--- a/tests/test_attention_fallback.py
++++ b/tests/test_attention_fallback.py
+@@ -1,3 +1,4 @@
++# STUDY: 对照 FA3 和 SDPA 的因果、窗口、GQA、缓存以及梯度。只有 SDPA 的用例能在 CPU 独立运行。
+ """
+ Test Flash Attention unified interface - verify FA3 and SDPA produce identical results.
+ 
+diff --git a/tests/test_engine.py b/tests/test_engine.py
+index 784ffcb959ca1a25348dcd25efa287b6fe37aebe..c83da655a024b3611f4cec520d243f3c7c19539c 100644
+--- a/tests/test_engine.py
++++ b/tests/test_engine.py
+@@ -1,3 +1,4 @@
++# STUDY: 用轻量模型与字节 tokenizer 测试 cache 和生成状态，覆盖复制、多样本、seed 和长度上限。
+ """
+ Test Engine class. Example run:
+ 
+diff --git a/tests/test_execution.py b/tests/test_execution.py
+index 1a9c47425aa6380d87b503d37f8f0d2c3d043fe7..73c10ec1f86bfa036f3c17f63e04e4f19a136d04 100644
+--- a/tests/test_execution.py
++++ b/tests/test_execution.py
+@@ -1,3 +1,4 @@
++# STUDY: 检查评测辅助子进程的输出、错误和资源清理行为。
+ """
+ Test the sandboxed Python execution used by tool use / HumanEval.
+ Each test adversarially checks one property of the sandbox.
+diff --git a/tests/test_optim.py b/tests/test_optim.py
+index 7337647e4f2418267dd7365b7179aaaa20eb6d10..431ff953bb9c5ebdad37dd210ba2508f22c0830f 100644
+--- a/tests/test_optim.py
++++ b/tests/test_optim.py
+@@ -1,3 +1,4 @@
++# STUDY: 验证 AdamW 参考一致性、优化器确定性与简单收敛，以及 Muon 更新的正交化性质。
+ """
+ Test the combined MuonAdamW optimizer (single rank, no process group).
+ The AdamW half is checked against torch.optim.AdamW as a reference;
+diff --git a/tests/test_tasks.py b/tests/test_tasks.py
+index bfc228f1b4e3b28468491b915a6dfa73f7b6fca3..12b99df726ad99451c07ebdc7eae303fb1c82011 100644
+--- a/tests/test_tasks.py
++++ b/tests/test_tasks.py
+@@ -1,3 +1,4 @@
++# STUDY: 使用小型合成任务验证切片、任务拼接和混合后的索引语义。
+ """
+ Test the Task container machinery: slicing views, mixtures, and the
+ HubDataset parquet wrapper (in-memory, no network).
+diff --git a/tests/test_tokenizer.py b/tests/test_tokenizer.py
+index be0d992292738d3a07d31e769a9a1a1aa75edd70..347f33694d37e3ce5326ce81cd31718419e2dee3 100644
+--- a/tests/test_tokenizer.py
++++ b/tests/test_tokenizer.py
+@@ -1,3 +1,4 @@
++# STUDY: 检查 tokenizer 编解码以及对话特殊 token 和监督掩码的契约。
+ """
+ Test the tokenizer: BPE round-trips, special tokens, and conversation rendering.
+ Trains a tiny throwaway tokenizer in-process so the test is hermetic

@@ -1,0 +1,3339 @@
+diff --git a/STUDY.md b/STUDY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..55851cca76e176346d760785e8dcd9a8797877fc
+--- /dev/null
++++ b/STUDY.md
+@@ -0,0 +1,19 @@
++# MiniMind 源码学习指南
++
++基于 jingyaogong/minimind 的 `96de8920ad12d888fb5c1c8ab4a42065f4c2ed98`，沿用 [Apache-2.0](LICENSE)。本分支的中文注释来自主仓库 `study/minimind/study/` 的同版本镜像。完整数学推导、手算和设备实测范围见主仓库 `study/minimind/docs/`。
++
++| 学习顺序 | 从哪里读 | 要追踪的数据 |
++|---|---|---|
++| 词表与样本 | [train_tokenizer.py](trainer/train_tokenizer.py)、[lm_dataset.py](dataset/lm_dataset.py) | 词表和 Chat Template 如何把文本变成 token、目标与忽略位置 |
++| 模型与预训练 | [train_pretrain.py](trainer/train_pretrain.py)、[model_minimind.py](model/model_minimind.py)、[trainer_utils.py](trainer/trainer_utils.py) | token → GQA/MoE 或 dense FFN → logits → 移位交叉熵 → 更新与 checkpoint |
++| 指令微调与对齐 | [train_full_sft.py](trainer/train_full_sft.py)、[train_lora.py](trainer/train_lora.py)、[train_dpo.py](trainer/train_dpo.py) | assistant 标签、可训练权重、偏好对与参考模型 |
++| 强化学习与蒸馏 | [rollout_engine.py](trainer/rollout_engine.py)、[train_grpo.py](trainer/train_grpo.py)、[train_ppo.py](trainer/train_ppo.py)、[train_distillation.py](trainer/train_distillation.py) | 采样响应、逐 token log-prob、奖励、优势和教师 logits |
++| 生成与评估 | [eval_llm.py](eval_llm.py)、[eval_toolcall.py](scripts/eval_toolcall.py) | prefill、逐步 decode、KV cache、采样和生成结果 |
++
++```text
++train_pretrain.train_epoch → MiniMindForCausalLM.forward → MiniMindModel.forward
++    → Decoder blocks → logits / loss → backward → optimizer.step → lm_checkpoint
++eval_llm → MiniMindForCausalLM.generate → forward → KV cache → sample → 下一 token
++```
++
++阅读 Attention 时先在纸上写出 Hq、Hkv 和 Dh。用长度 3 的输入追踪训练时的全序列因果遮挡，再比较 prefill 后仅输入一个 token 时 cache 序列轴如何增长。实际运行前按上游 README 安装相应依赖，训练数据、checkpoint 和设备由上游入口配置。主仓库的 CPU 实验可用来单步检查张量。
+diff --git a/dataset/__init__.py b/dataset/__init__.py
+index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..26072c418dc790f6c40200d752b6ab075a09fe50 100644
+--- a/dataset/__init__.py
++++ b/dataset/__init__.py
+@@ -0,0 +1 @@
++# STUDY: 包入口保留空实现。具体公开实现由调用方从同目录子模块显式导入。
+diff --git a/dataset/lm_dataset.py b/dataset/lm_dataset.py
+index 6aa220b7cc5ab31c8254fc84c099707b41e9a00d..30a7cf21880e3061d1c537d08531584e82b5501f 100644
+--- a/dataset/lm_dataset.py
++++ b/dataset/lm_dataset.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: 上游 jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 数据入口：JSONL→tokenizer/chat template→输入 ID/标签/mask 或 RL prompt。Pretrain/SFT 由模型内部 shift；DPO 由 Dataset 显式 shift，不能混用。所有 ID/label 默认 int64 CPU；DataLoader 叠加 B 轴。截断、pad、assistant mask 和工具 schema 必须与固定 tokenizer 一致。
+ from torch.utils.data import Dataset
+ import torch
+ import json
+@@ -6,6 +9,7 @@ import random
+ from datasets import load_dataset, Features, Sequence, Value
+ os.environ["TOKENIZERS_PARALLELISM"] = "false"
+ 
++# STUDY: 对非 tool-use 会话概率性补 system；可能改变随机状态，不能把增强后的样本当原始文本。
+ def pre_processing_chat(conversations, add_system_ratio=0.2):
+     # tool use 数据完整保留不做处理
+     if any(conv.get('tools') for conv in conversations): return conversations
+@@ -28,15 +32,18 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
+             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
+     return conversations
+ 
++# STUDY: 按概率去掉空 think 标记；DPO chosen/rejected 应使用相同随机决定，避免模板差异成为偏好捷径。
+ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_think=None):
+     # 以80%概率移除空思考标签
+     if '<think>\n\n</think>\n\n' in prompt_content:
+         if remove_empty_think is None:
++            # STUDY: 同一随机决定用于两个候选，减少数据处理偏差。
+             remove_empty_think = random.random() > empty_think_ratio
+         if remove_empty_think:
+             prompt_content = prompt_content.replace('<think>\n\n</think>\n\n', '')
+     return prompt_content
+ 
++# STUDY: text 字段→定长 [T] input_ids/labels；BOS/EOS/pad，pad 标签 -100。
+ class PretrainDataset(Dataset):
+     def __init__(self, data_path, tokenizer, max_length=512):
+         super().__init__()
+@@ -49,28 +56,37 @@ class PretrainDataset(Dataset):
+ 
+     def __getitem__(self, index):
+         sample = self.samples[index]
++        # STUDY: 文本最多编码 T-2 个 token，为 BOS/EOS 留出空间；需 T>=2。
+         tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
++        # STUDY: 拼接特殊 token，序列仍未 shift。
+         tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
++        # STUDY: 右 padding 到 T，使 batch 能直接 stack；pad id 不是训练目标。
+         input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
+         input_ids = torch.tensor(input_ids, dtype=torch.long)
++        # STUDY: 复制存储，修改 labels 不影响模型输入。
+         labels = input_ids.clone()
++        # STUDY: 同形布尔 mask [T]，-100 由 CE 忽略；模型内部将 labels[1:] 与 logits[:-1] 对齐。
+         labels[input_ids == self.tokenizer.pad_token_id] = -100
+         return input_ids, labels
+ 
+ 
++# STUDY: 结构化 conversations → chat template → assistant 监督区域。用户/system prompt 作为上下文，不直接计 CE。
+ class SFTDataset(Dataset):
+     def __init__(self, jsonl_path, tokenizer, max_length=1024):
+         super().__init__()
+         self.tokenizer = tokenizer
+         self.max_length = max_length
++        # STUDY: 显式字段定义约束 JSON 数据 schema；reasoning/tools/tool_calls 可空但须类型兼容。
+         features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
+         self.samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
++        # STUDY: assistant 起始标记由 tokenizer 编码成 token 序列，不能假定单 ID。
+         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+         self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+ 
+     def __len__(self):
+         return len(self.samples)
+ 
++    # STUDY: 将 role/content 等映射为 tokenizer 模板文本；RLAIF 的同名方法移除最后回答并打开生成 prompt，详见对应类。
+     def create_chat_prompt(self, conversations):
+         messages = []
+         tools = None
+@@ -88,10 +104,13 @@ class SFTDataset(Dataset):
+             tools=tools
+         )
+ 
++    # STUDY: 输入定长 ID 列表 [T]，输出 [T]；默认 -100，仅 assistant 回答及结束标记位置改成原 ID。
+     def generate_labels(self, input_ids):
++        # STUDY: 先全忽略，避免 user/system 文字被误当监督目标。
+         labels = [-100] * len(input_ids)
+         i = 0
+         while i < len(input_ids):
++            # STUDY: 搜索 assistant 开始 token 模式；需要模板/特殊 token 一致；同样逻辑用于 DPO mask。
+             if input_ids[i:i + len(self.bos_id)] == self.bos_id:
+                 start = i + len(self.bos_id)
+                 end = start
+@@ -99,7 +118,9 @@ class SFTDataset(Dataset):
+                     if input_ids[end:end + len(self.eos_id)] == self.eos_id:
+                         break
+                     end += 1
++                # STUDY: 监督回答及 EOS，截断在 max_length；缺失 EOS 的截断样本需检查 padding 和有效目标。
+                 for j in range(start, min(end + len(self.eos_id), self.max_length)):
++                    # STUDY: 只在 assistant 区保留 token ID；移位在模型 forward 中完成。
+                     labels[j] = input_ids[j]
+                 i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
+             else:
+@@ -111,8 +132,10 @@ class SFTDataset(Dataset):
+         conversations = pre_processing_chat(sample['conversations'])
+         prompt = self.create_chat_prompt(conversations)
+         prompt = post_processing_chat(prompt)
++        # STUDY: 模板文本→ID 后截断，可能截掉 assistant 目标；训练前检查有效标签数。
+         input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
+         input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
++        # STUDY: 保持 [T] 对齐；CE 再 shift 一次。
+         labels = self.generate_labels(input_ids)
+         # # === 调试打印 ===
+         # print(f"\n--- Sample {index} ---")
+@@ -122,12 +145,14 @@ class SFTDataset(Dataset):
+         return torch.tensor(input_ids, dtype=torch.long), torch.tensor(labels, dtype=torch.long)
+ 
+ 
++# STUDY: 每条 chosen/rejected 同 prompt 偏好对；分别模板化、截断/pad、显式 shift，返回 6 个 [T-1] tensor。
+ class DPODataset(Dataset):
+     def __init__(self, file_path, tokenizer, max_length=4096):
+         super().__init__()
+         self.tokenizer = tokenizer
+         self.max_length = max_length
+         self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
++        # STUDY: assistant 起始标记由 tokenizer 编码成 token 序列，不能假定单 ID。
+         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+         self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+         self.samples = load_dataset('json', data_files=file_path, split='train')
+@@ -139,6 +164,7 @@ class DPODataset(Dataset):
+         sample = self.samples[index]
+         chosen = sample['chosen']  # 是一个 list，里面包含若干 {role, content}
+         rejected = sample['rejected']  # 同上
++        # STUDY: 偏好好的完整对话，模板应与 rejected 相同。
+         chosen_prompt = self.tokenizer.apply_chat_template(
+             chosen, tokenize=False, add_generation_prompt=False
+         )
+@@ -146,6 +172,7 @@ class DPODataset(Dataset):
+         rejected_prompt = self.tokenizer.apply_chat_template(
+             rejected, tokenize=False, add_generation_prompt=False
+         )
++        # STUDY: 同一随机决定用于两个候选，减少数据处理偏差。
+         remove_empty_think = random.random() > 0.2
+         chosen_prompt = post_processing_chat(chosen_prompt, remove_empty_think=remove_empty_think)
+         rejected_prompt = post_processing_chat(rejected_prompt, remove_empty_think=remove_empty_think)
+@@ -157,15 +184,22 @@ class DPODataset(Dataset):
+         )
+ 
+         chosen_input_ids = chosen_encoding['input_ids']
++        # STUDY: [T] 0/1 mask，只有 assistant 位置参与序列 logprob。
+         chosen_loss_mask = self.generate_loss_mask(chosen_input_ids)
+ 
+         rejected_input_ids = rejected_encoding['input_ids']
+         rejected_loss_mask = self.generate_loss_mask(rejected_input_ids)
++        # STUDY: [T]→[T-1] 预测输入，DPO trainer 调用 model 不传 labels，避免重复 shift。
+         x_chosen = torch.tensor(chosen_input_ids[:-1], dtype=torch.long)
++        # STUDY: 目标从位置1开始，[T-1]；gather 需合法词表 ID，不用 -100。
+         y_chosen = torch.tensor(chosen_input_ids[1:], dtype=torch.long)
++        # STUDY: 与 y_chosen 同步去掉第一位。
+         mask_chosen = torch.tensor(chosen_loss_mask[1:], dtype=torch.long)
++        # STUDY: rejected 同 chosen 的输入切片。
+         x_rejected = torch.tensor(rejected_input_ids[:-1], dtype=torch.long)
++        # STUDY: rejected 的下一 token 目标。
+         y_rejected = torch.tensor(rejected_input_ids[1:], dtype=torch.long)
++        # STUDY: rejected mask 与目标位置严格对齐。
+         mask_rejected = torch.tensor(rejected_loss_mask[1:], dtype=torch.long)
+ 
+         return {
+@@ -177,10 +211,12 @@ class DPODataset(Dataset):
+             'mask_rejected': mask_rejected
+         }
+ 
++    # STUDY: 输入 [T]，输出 [T] 0/1，assistant 区域为1；不同于 CE 的 ignore_index。
+     def generate_loss_mask(self, input_ids):
+         loss_mask = [0] * len(input_ids)
+         i = 0
+         while i < len(input_ids):
++            # STUDY: 搜索 assistant 开始 token 模式；需要模板/特殊 token 一致；同样逻辑用于 DPO mask。
+             if input_ids[i:i + len(self.bos_id)] == self.bos_id:
+                 start = i + len(self.bos_id)
+                 end = start
+@@ -188,6 +224,7 @@ class DPODataset(Dataset):
+                     if input_ids[end:end + len(self.eos_id)] == self.eos_id:
+                         break
+                     end += 1
++                # STUDY: 监督回答及 EOS，截断在 max_length；缺失 EOS 的截断样本需检查 padding 和有效目标。
+                 for j in range(start, min(end + len(self.eos_id), self.max_length)):
+                     loss_mask[j] = 1
+                 i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
+@@ -196,6 +233,7 @@ class DPODataset(Dataset):
+         return loss_mask
+ 
+ 
++# STUDY: RL 仅提供 prompt；rollout 由 policy 生成 response，reward model/规则打分。
+ class RLAIFDataset(Dataset):
+     def __init__(self, jsonl_path, tokenizer, max_length=1024, thinking_ratio=0.5):
+         super().__init__()
+@@ -203,16 +241,19 @@ class RLAIFDataset(Dataset):
+         self.max_length = max_length
+         self.thinking_ratio = thinking_ratio  # 按概率开启 thinking
+         self.samples = load_dataset('json', data_files=jsonl_path, split='train')
++        # STUDY: assistant 起始标记由 tokenizer 编码成 token 序列，不能假定单 ID。
+         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant', add_special_tokens=False).input_ids
+         self.eos_id = tokenizer(f'{tokenizer.eos_token}', add_special_tokens=False).input_ids
+ 
+     def __len__(self):
+         return len(self.samples)
+ 
++    # STUDY: 将 role/content 等映射为 tokenizer 模板文本；RLAIF 的同名方法移除最后回答并打开生成 prompt，详见对应类。
+     def create_chat_prompt(self, conversations):
+         conversations = pre_processing_chat(conversations)
+         use_thinking = random.random() < self.thinking_ratio
+         return self.tokenizer.apply_chat_template(
++            # STUDY: 去掉最后 assistant 参考回答，避免生成阶段泄露目标。
+             conversations[:-1],
+             tokenize=False,
+             open_thinking=use_thinking,
+@@ -227,6 +268,7 @@ class RLAIFDataset(Dataset):
+             'answer': ""
+         }
+ 
++# STUDY: 保存 messages、工具 schema、gt；交互由 train_agent.rollout_single 负责，Dataset 不执行工具。
+ class AgentRLDataset(Dataset):
+     def __init__(self, jsonl_path, tokenizer, max_length=1024):
+         super().__init__()
+@@ -240,6 +282,7 @@ class AgentRLDataset(Dataset):
+     def __len__(self):
+         return len(self.samples)
+ 
++    # STUDY: 取 system.tools，保留上下文但排除最后参考回答；解析 JSON 字符串与对象兼容。
+     def parse_conversations(self, conversations):
+         messages = []
+         tools = None
+@@ -253,6 +296,7 @@ class AgentRLDataset(Dataset):
+     def __getitem__(self, index):
+         sample = self.samples[index]
+         messages, tools = self.parse_conversations(sample['conversations'])
++        # STUDY: 返回原始结构对象而非定长张量，agent collate_fn 单独处理。
+         return {'messages': messages, 'tools': tools, 'gt': sample['gt']}
+ 
+ 
+diff --git a/eval_llm.py b/eval_llm.py
+index 020e95526bb3277839e5b7245fb4377ea7565e72..4e4d151704fc82b9592d6e855f27df993a9ca479 100755
+--- a/eval_llm.py
++++ b/eval_llm.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: 模型加载与交互推理：init_model→prompt/template→tokenize→generate→decode→速度统计。推理不是正式 benchmark；在模型根目录运行，权重/配置路径相对 cwd。
+ import os
+ import time
+ import argparse
+@@ -10,6 +13,7 @@ from model.model_lora import *
+ from trainer.trainer_utils import setup_seed, get_model_params
+ warnings.filterwarnings('ignore')
+ 
++# STUDY: 根据参数加载 tokenizer/模型/权重；结构配置必须与训练一致。仅加载可信本地权重与代码。返回模型及 tokenizer，具体路径以本函数为准。
+ def init_model(args):
+     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
+@@ -20,6 +24,7 @@ def init_model(args):
+             inference_rope_scaling=args.inference_rope_scaling
+         ))
+         moe_suffix = '_moe' if args.use_moe else ''
++        # STUDY: 按权重前缀、hidden_size、MoE suffix 解析 .pth 路径；不是自动识别全部架构。
+         ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
+         if args.lora_weight != 'None':
+@@ -31,6 +36,7 @@ def init_model(args):
+     if torch.device(args.device).type == 'cuda': model = model.half()
+     return model.eval().to(args.device), tokenizer
+ 
++# STUDY: CLI/应用入口：加载模型→构造 prompt→生成→解码/评估。
+ def main():
+     parser = argparse.ArgumentParser(description="MiniMind模型推理与对话")
+     parser.add_argument('--load_from', default='model', type=str, help="模型加载路径（model=原生torch权重，其他路径=transformers格式）")
+@@ -65,6 +71,7 @@ def main():
+     conversation = []
+     model, tokenizer = init_model(args)
+     input_mode = int(input('[0] 自动测试\n[1] 手动输入\n'))
++    # STUDY: 流式 decoder 消费生成 token；skip_prompt 等参数避免重复输出输入，需保证结束通知。
+     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+     
+     prompt_iter = prompts if input_mode == 0 else iter(lambda: input('💬: '), '')
+@@ -74,22 +81,28 @@ def main():
+         conversation = conversation[-args.historys:] if args.historys else []
+         conversation.append({"role": "user", "content": prompt})
+         if 'pretrain' in args.weight:
++            # STUDY: Base 模型用原始文本续写，与 SFT chat template 区别。
+             inputs = tokenizer.bos_token + prompt
+         else:
++            # STUDY: SFT/RL 使用训练兼容的 chat template；思考开关不是硬性保证推理能力。
+             inputs = tokenizer.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True, open_thinking=bool(args.open_thinking))
+         
++        # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+         inputs = tokenizer(inputs, return_tensors="pt", truncation=True).to(args.device)
+ 
+         print('🧠: ', end='')
+         st = time.time()
++        # STUDY: 自回归生成 [B,T+R]，推理无需训练梯度；限制新 token 数，cache 与采样参数影响性能/输出。
+         generated_ids = model.generate(
+             inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+             max_new_tokens=args.max_new_tokens, do_sample=True, streamer=streamer,
+             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
+             top_p=args.top_p, temperature=args.temperature, repetition_penalty=1
+         )
++        # STUDY: 切掉前 T 个 prompt token，只解码新生成 R 个 token；特殊标记处理影响 tool parser。
+         response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
+         conversation.append({"role": "assistant", "content": response})
++        # STUDY: 生成 token 数 = 输出长度−输入长度；不能以字符数代替 token 数。
+         gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
+         print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s\n\n') if args.show_speed else print('\n\n')
+ 
+diff --git a/model/__init__.py b/model/__init__.py
+index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..26072c418dc790f6c40200d752b6ab075a09fe50 100644
+--- a/model/__init__.py
++++ b/model/__init__.py
+@@ -0,0 +1 @@
++# STUDY: 包入口保留空实现。具体公开实现由调用方从同目录子模块显式导入。
+diff --git a/model/model_lora.py b/model/model_lora.py
+index 37c160049dfa577c791598d3c1e9b5d2f9013ee4..08b1ae6df933f9a211867bab202530b1b3123690 100644
+--- a/model/model_lora.py
++++ b/model/model_lora.py
+@@ -1,39 +1,53 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: 上游 jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: LoRA 参数高效训练：train_lora 调用 apply_lora 注入低秩分支，冻结 base，仅训练 adapter；save/load/merge 支持权重交付。输入最后轴 d_in，输出 d_out，rank=r。原始权重/LoRA 权重需一致配置；仅加载可信 checkpoint。
+ import torch
+ from torch import optim, nn
+ 
+ 
+ # 定义Lora网络结构
++# STUDY: A [r,d_in]、B [d_out,r]；参数量 r(d_in+d_out)；增量 ΔW=(alpha/r)BA。
+ class LoRA(nn.Module):
+     def __init__(self, in_features, out_features, rank, lora_alpha=None):
+         super().__init__()
+         self.rank = rank  # LoRA的秩（rank），控制低秩矩阵的大小
++        # STUDY: alpha/r 控制增量幅度；rank 必须正，默认 alpha=rank。
+         scaling = (rank if lora_alpha is None else lora_alpha) / rank
++        # STUDY: 缩放保存为 FP32 buffer，随模型迁移但不参与梯度。
+         self.register_buffer("scaling", torch.tensor(scaling, dtype=torch.float32))
++        # STUDY: 输入 [...,d_in]→[...,r]；随机 A 打破对称。
+         self.A = nn.Linear(in_features, rank, bias=False)  # 低秩矩阵A
++        # STUDY: [...,r]→[...,d_out]；B 零初始化使初始增量为0。
+         self.B = nn.Linear(rank, out_features, bias=False)  # 低秩矩阵B
+         # 矩阵A高斯初始化
+         self.A.weight.data.normal_(mean=0.0, std=0.02)
+         # 矩阵B全0初始化
+         self.B.weight.data.zero_()
+ 
++    # STUDY: 返回 [...,d_out]，dtype/device 跟分支配置；梯度经过 B/A，不改变 base W。
+     def forward(self, x):
++        # STUDY: 两次线性变换避免显式构造大 ΔW，最后逐元素缩放。
+         return self.B(self.A(x)) * self.scaling
+ 
+ 
++# STUDY: 在符合条件的方阵 Linear 上附加 adapter 并包装 forward；非所有 Linear，重复调用可能重复包装。冻结参数由训练器处理。
+ def apply_lora(model, rank=16, lora_alpha=None):
+     for name, module in model.named_modules():
++        # STUDY: 此版本只选择 in_features==out_features 的线性层；GQA 的非方形 K/V 不一定被选中。
+         if isinstance(module, nn.Linear) and module.in_features == module.out_features:
+             lora = LoRA(module.in_features, module.out_features, rank=rank, lora_alpha=lora_alpha).to(model.device)
+             setattr(module, "lora", lora)
+             original_forward = module.forward
+ 
+             # 显式绑定
++            # STUDY: 默认参数捕获当前层函数，避免循环闭包引用最后一层；两路输出同形相加。
+             def forward_with_lora(x, layer1=original_forward, layer2=lora):
+                 return layer1(x) + layer2(x)
+ 
+             module.forward = forward_with_lora
+ 
+ 
++# STUDY: 加载 adapter state，移除 DDP module. 前缀；strict=False 可能静默缺键，验证 rank 与名称。
+ def load_lora(model, path):
+     state_dict = torch.load(path, map_location=model.device)
+     state_dict = {(k[7:] if k.startswith('module.') else k): v for k, v in state_dict.items()}
+@@ -44,27 +58,33 @@ def load_lora(model, path):
+             module.lora.load_state_dict(lora_state, strict=False)
+ 
+ 
++# STUDY: 只保存 adapter 参数/buffer；weight 半精度，scaling FP32；不等价完整模型。
+ def save_lora(model, path):
+     raw_model = getattr(model, '_orig_mod', model)
+     state_dict = {}
+     for name, module in raw_model.named_modules():
+         if hasattr(module, 'lora'):
+             clean_name = name[7:] if name.startswith("module.") else name
++            # STUDY: 按模块名构建稳定键，CPU 存储；half 可能损失精度。
+             lora_state = {f'{clean_name}.lora.{k}': v.cpu().half() if k.endswith('.weight') else v.cpu().float()
+                           for k, v in module.lora.state_dict().items()}
+             state_dict.update(lora_state)
+     torch.save(state_dict, path)
+ 
+ 
++# STUDY: 推理交付：将 ΔW 加到原 weight 后保存无 adapter state；合并前后数值应在容差内一致。
+ def merge_lora(model, lora_path, save_path):
+     load_lora(model, lora_path)
+     raw_model = getattr(model, '_orig_mod', model)
+     state_dict = {k: v.cpu().half() for k, v in raw_model.state_dict().items() if '.lora.' not in k}
+     for name, module in raw_model.named_modules():
++        # STUDY: 此版本只选择 in_features==out_features 的线性层；GQA 的非方形 K/V 不一定被选中。
+         if isinstance(module, nn.Linear) and '.lora.' not in name:
+             state_dict[f'{name}.weight'] = module.weight.data.clone().cpu().float()
+             if hasattr(module, 'lora'):
++                # STUDY: [d_out,r]@[r,d_in]→[d_out,d_in]；FP32 累积再转半精度保存，rank 是收缩轴。
+                 delta = (module.lora.B.weight.data.float() @ module.lora.A.weight.data.float()) * module.lora.scaling.float()
++                # STUDY: 同形矩阵相加，输出合并权重；不修改当前原模块对象。
+                 state_dict[f'{name}.weight'] += delta.cpu()
+             state_dict[f'{name}.weight'] = state_dict[f'{name}.weight'].half()
+     torch.save(state_dict, save_path)
+diff --git a/model/model_minimind.py b/model/model_minimind.py
+index ba6cd26c7811ec3a43edda8a0bd6d7f05b11dac8..2bd02d0d8834a0496122ccd928c66e7b2d05a822 100644
+--- a/model/model_minimind.py
++++ b/model/model_minimind.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: 上游 jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 模型核心：Config → Embedding → L 个 PreNorm Decoder Block → final RMSNorm → LM head → CE 或生成。上游 train_pretrain/SFT/RL/eval_llm 均复用本文件。训练不缓存 KV；生成使用逐层 cache。B=批大小，T=本轮 token 数，S=历史长度，Tk=S+T，D=hidden，Hq/Hkv=Q/KV head 数，Dh=head_dim，I=FFN 宽度，V=词表，E=专家数，K=top-k。dtype/device 由模型与输入决定；下面标记具体 FP32、布局和梯度边界。详见 llm_study/study/minimind/docs/tensor-shapes.md。
+ import math, torch, torch.nn.functional as F
+ from torch import nn
+ from transformers.activations import ACT2FN
+@@ -7,8 +10,10 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+ # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+ #                                     MiniMind Config
+ # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
++# STUDY: 配置契约：D/Hq 决定默认 Dh，Hq 应为 Hkv 整数倍、Dh 偶数；use_moe 选择 dense/专家路径，所有 checkpoint 的结构配置必须匹配。
+ class MiniMindConfig(PretrainedConfig):
+     model_type = "minimind"
++    # STUDY: 构造配置对象并传递基础 PretrainedConfig；kwargs 决定词表、头数、dropout 和位置参数，配置应保存以重建 checkpoint。
+     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
+         super().__init__(**kwargs)
+         self.hidden_size = hidden_size
+@@ -21,14 +26,17 @@ class MiniMindConfig(PretrainedConfig):
+         self.flash_attn = kwargs.get("flash_attn", True)
+         self.num_attention_heads = kwargs.get("num_attention_heads", 8)
+         self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
++        # STUDY: D 默认拆为 Hq×Dh；若显式指定 Dh，则 Q 投影宽度由 Hq×Dh 决定。
+         self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
+         self.hidden_act = kwargs.get("hidden_act", 'silu')
++        # STUDY: FFN 中间宽度按 ceil(D*pi/64)*64 对齐；不是 attention 的 head 维度。
+         self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
+         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
+         self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
+         self.rope_theta = kwargs.get("rope_theta", 1e6)
+         self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
+         self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
++        # STUDY: 可选 YaRN 扩展频率；位置容量不意味着训练时覆盖相同长度。
+         self.rope_scaling = {
+             "beta_fast": 32,
+             "beta_slow": 1,
+@@ -47,19 +55,27 @@ class MiniMindConfig(PretrainedConfig):
+ # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+ #                                     MiniMind Model
+ # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
++# STUDY: RMSNorm 在最后一个特征轴归一化，不减均值；weight [dim] 是可训练缩放。
+ class RMSNorm(torch.nn.Module):
++    # STUDY: dim 是最后轴宽度，weight [dim] 初始化为1，eps 用于数值稳定。
+     def __init__(self, dim: int, eps: float = 1e-5):
+         super().__init__()
+         self.eps = eps
+         self.weight = nn.Parameter(torch.ones(dim))
+ 
++    # STUDY: x [...,dim] → 同形；沿最后轴求 mean(x²) 得 [...,1]，广播 rsqrt(mean+eps)，eps 防止除零。
+     def norm(self, x):
++        # STUDY: 逐元素缩放，梯度同时经分子与 RMS 分母传播；非 BatchNorm。
+         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+ 
++    # STUDY: 输入 x [...,dim]，返回同 shape/dtype/device；FP32 中间归一化，梯度流到 x 与 weight。
+     def forward(self, x):
++        # STUDY: 先 x.float() 降低平方/均值的低精度风险；[dim] 权重广播到前置轴，返回原 dtype。
+         return (self.weight * self.norm(x.float())).type_as(x)
+ 
++# STUDY: 生成 cos/sin 位置表 [end,Dh]，不是可训练 embedding；需要偶数 Dh；可选 YaRN 调整频率。
+ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6, rope_scaling: dict = None):
++    # STUDY: 偶数特征索引 [Dh/2] → 逆频率 1/base^(2i/Dh)，每对特征共享频率。
+     freqs, attn_factor = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)), 1.0
+     if rope_scaling is not None: # YaRN: f'(i) = f(i)((1-γ) + γ/s), where γ∈[0,1] is linear ramp
+         orig_max, factor, beta_fast, beta_slow, attn_factor = (
+@@ -69,71 +85,115 @@ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float =
+         if end / orig_max > 1.0:
+             inv_dim = lambda b: (dim * math.log(orig_max / (b * 2 * math.pi))) / (2 * math.log(rope_base))
+             low, high = max(math.floor(inv_dim(beta_fast)), 0), min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1)
++            # STUDY: 按频率维构造线性 ramp [Dh/2]，限制在 [0,1]；插值决定缩放程度。
+             ramp = torch.clamp((torch.arange(dim // 2, device=freqs.device).float() - low) / max(high - low, 0.001), 0, 1)
++            # STUDY: 逐元素调整逆频率；高低频率混合影响长位置旋转角。
+             freqs = freqs * (1 - ramp + ramp / factor)
++    # STUDY: 位置 [end]；外积前每个位置与每个频率独立。
+     t = torch.arange(end, device=freqs.device)
++    # STUDY: [end] outer [Dh/2] → [end,Dh/2]，角度 p×freq；FP32 表。
+     freqs = torch.outer(t, freqs).float()
++    # STUDY: 沿特征轴复制为 [end,Dh]，匹配 rotate_half 前后半配对布局。
+     freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1) * attn_factor
++    # STUDY: sin 同形；乘 attention_factor 是 YaRN 路径可选缩放。
+     freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1) * attn_factor
+     return freqs_cos, freqs_sin
+ 
++# STUDY: Q [B,T,Hq,Dh]、K [B,T,Hkv,Dh]，cos/sin [T,Dh]；输出同形，V 不做旋转。
+ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
++    # STUDY: 最后轴前后半分块；[-后半,前半] 实现二维旋转的正交配对。
+     def rotate_half(x): return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
++    # STUDY: cos.unsqueeze(1) [T,1,Dh] → 广播 B/Hq；q*cos+rotate(q)*sin，最后恢复 q.dtype。
+     q_embed = ((q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))).to(q.dtype)
++    # STUDY: 相同位置角广播 Hkv，保持 KV heads 较少的布局。
+     k_embed = ((k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))).to(k.dtype)
+     return q_embed, k_embed
+ 
++# STUDY: 输入 [B,Tk,Hkv,Dh]，n_rep=Hq/Hkv；返回 [B,Tk,Hq,Dh]，每个 KV head 连续供一组 Q heads 使用。
+ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+     bs, slen, num_key_value_heads, head_dim = x.shape
+     if n_rep == 1: return x
++    # STUDY: 插入重复轴 [B,Tk,Hkv,1,Dh]，expand 到 n_rep，再合并相邻 head/rep；expand 可是 stride=0 视图，reshape 可能物化复制。
+     return (x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
+ 
++# STUDY: GQA 因果自注意力：线性投影→拆头→Q/K norm+RoPE→可选 KV 拼接→repeat→SDPA/显式 attention→合头→输出投影。
+ class Attention(nn.Module):
++    # STUDY: 根据 MiniMindConfig 分配 Q/K/V/O 四个无 bias Linear 和 Q/K RMSNorm；Hq/Hkv/Dh 决定投影及缓存形状。
+     def __init__(self, config: MiniMindConfig):
+         super().__init__()
+         self.num_key_value_heads = config.num_attention_heads if config.num_key_value_heads is None else config.num_key_value_heads
+         self.n_local_heads = config.num_attention_heads
+         self.n_local_kv_heads = self.num_key_value_heads
++        # STUDY: 分组倍率 Hq/Hkv；若配置不能整除，后续 Q/K head 轴不匹配。
+         self.n_rep = self.n_local_heads // self.n_local_kv_heads
++        # STUDY: D 默认拆为 Hq×Dh；若显式指定 Dh，则 Q 投影宽度由 Hq×Dh 决定。
+         self.head_dim = config.head_dim
+         self.is_causal = True
++        # STUDY: Linear 权重 [Hq*Dh,D]，输入 [B,T,D] → Q [B,T,Hq*Dh]。
+         self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
++        # STUDY: K [B,T,Hkv*Dh]，较少 KV head 降低参数量/缓存。
+         self.k_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
++        # STUDY: V 同 K 宽度，但不参与 QK 点积/位置旋转。
+         self.v_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
++        # STUDY: 合并 Hq×Dh 后投影回 D，确保与残差同形。
+         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
++        # STUDY: 在每个 Q head 的 Dh 轴归一化，而非跨所有 Hq。
+         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
++        # STUDY: 在每个 KV head 的 Dh 轴归一化。
+         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+         self.attn_dropout = nn.Dropout(config.dropout)
+         self.resid_dropout = nn.Dropout(config.dropout)
+         self.dropout = config.dropout
++        # STUDY: 是否可调用 SDPA；实际 kernel（flash/memory efficient/math）由 PyTorch 后端选择。
+         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and config.flash_attn
+ 
++    # STUDY: 输入 x [B,T,D]；位置表切片 [T,Dh]；past=(K,V) [B,S,Hkv,Dh] 或 None；mask [B,Tk] 中 1 可见。返回 [B,T,D] 及可选 cache。显式注意力算量 O(B Hq T Tk Dh)。
+     def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+         bsz, seq_len, _ = x.shape
++        # STUDY: 三个独立线性投影，共享输入但权重不同；Q、K、V 是特征而非 token ID。
+         xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
++        # STUDY: [B,T,Hq*Dh] → [B,T,Hq,Dh]，拆最后轴，不交换 token/head。
+         xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
++        # STUDY: [B,T,Hkv*Dh] → [B,T,Hkv,Dh]，保持 KV heads 少于 Q。
+         xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
++        # STUDY: V 拆头同 K，元素数不变。
+         xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
++        # STUDY: Q/K 按 Dh 归一化后再旋转位置；V 保持不变。
+         xq, xk = self.q_norm(xq), self.k_norm(xk)
+         cos, sin = position_embeddings
++        # STUDY: Q/K 旋转前后 shape 不变；位置角只对应本轮 T 个位置。
+         xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+         if past_key_value is not None:
++            # STUDY: 沿 T 轴拼接历史 [B,S,Hkv,Dh] 与本轮 [B,T,Hkv,Dh] → [B,Tk,Hkv,Dh]；cat 通常分配新缓存。
+             xk = torch.cat([past_key_value[0], xk], dim=1)
++            # STUDY: V 同样沿序列轴增长；K/V 历史长度必须一致。
+             xv = torch.cat([past_key_value[1], xv], dim=1)
++        # STUDY: 保存未 repeat 的 KV layout，避免按 Hq 持久存储；use_cache=False 返回 None。
+         past_kv = (xk, xv) if use_cache else None
++        # STUDY: Q [B,T,Hq,Dh]→[B,Hq,T,Dh]；K/V repeat 后 [B,Tk,Hq,Dh]→[B,Hq,Tk,Dh]，head 作为 batch 轴。transpose 常为视图。
+         xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2), repeat_kv(xv, self.n_rep).transpose(1, 2))
++        # STUDY: 条件选择 SDPA：有历史的因果路径不直接假设等长 causal mask；padding mask 非全1时使用显式实现。torch.all 可能设备同步。
+         if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
++            # STUDY: SDPA 输入 [B,Hq,T,Dh],[B,Hq,Tk,Dh]，输出 [B,Hq,T,Dh]；训练 dropout，eval dropout=0。
+             output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0, is_causal=self.is_causal)
+         else:
++            # STUDY: K 转 [B,Hq,Dh,Tk]；Q@Kᵀ 收缩 Dh → [B,Hq,T,Tk]。先 matmul 再 float（不是先 FP32 matmul），除 sqrt(Dh) 控制方差。
+             scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
++            # STUDY: 最后 T 个 key 是本轮 token，向其加上 [T,T] 上三角 -inf；历史 S 个 key 可见，避免未来信息泄露。
+             if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
++            # STUDY: [B,Tk]→[B,1,1,Tk] 广播 head/query 轴；0 加 -1e9、1 加0。全遮蔽/低精度边界需实测。
+             if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
++            # STUDY: 沿 Tk 归一化；weights [B,Hq,T,Tk] 转 Q dtype，再 @V 收缩 Tk → [B,Hq,T,Dh]。
+             output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
++        # STUDY: [B,Hq,T,Dh]→[B,T,Hq,Dh]→[B,T,Hq*Dh]，先交换轴再合并；reshape 可能复制。
+         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
++        # STUDY: 输出线性层回 [B,T,D]，残差 dropout 在训练时生效。
+         output = self.resid_dropout(self.o_proj(output))
+         return output, past_kv
+ 
++# STUDY: SwiGLU：gate/up [B,T,D]→[B,T,I]，SiLU(gate)*up（逐元素）后 down 回 [B,T,D]；O(B T D I)，逐 token 独立。
+ class FeedForward(nn.Module):
++    # STUDY: 创建 gate/up [I,D] 与 down [D,I]；I 取传入值或 config.intermediate_size。
+     def __init__(self, config: MiniMindConfig, intermediate_size: int = None):
+         super().__init__()
+         intermediate_size = intermediate_size or config.intermediate_size
+@@ -142,10 +202,14 @@ class FeedForward(nn.Module):
+         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
+         self.act_fn = ACT2FN[config.hidden_act]
+ 
++    # STUDY: 输入 x [B,T,D]（专家路径也可为 [Ni,D]），返回同形；gate/up 线性映射到 I，再逐元素门控、down 回 D。
+     def forward(self, x):
++        # STUDY: 两路投影同形 [B,T,I]；门控非线性乘 up 而非矩阵乘，再 down [B,T,D]；梯度流过 gate/up/down。
+         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+ 
++# STUDY: 稀疏 MoE：每 token 路由 E 个 expert 中的 K 个，概率加权求和；训练额外 load-balancing loss。
+ class MOEFeedForward(nn.Module):
++    # STUDY: 建立 router [E,D] 和 E 个独立 FeedForward expert；每 token 激活 K 个，所有专家参数仍需存储。
+     def __init__(self, config: MiniMindConfig):
+         super().__init__()
+         self.config = config
+@@ -153,34 +217,52 @@ class MOEFeedForward(nn.Module):
+         self.experts = nn.ModuleList([FeedForward(config, intermediate_size=config.moe_intermediate_size) for _ in range(config.num_experts)])
+         self.act_fn = ACT2FN[config.hidden_act]
+ 
++    # STUDY: 输入 [B,T,D]，按 token flatten 路由到专家后累加恢复 [B,T,D]；训练时写入 aux_loss 标量。
+     def forward(self, x):
+         batch_size, seq_len, hidden_dim = x.shape
++        # STUDY: [B,T,D]→[N=B*T,D]，token 作为路由单位；view 要求相容布局。
+         x_flat = x.view(-1, hidden_dim)
++        # STUDY: gate logits [N,E]，沿 E 做 softmax，得到每 token 专家概率。
+         scores = F.softmax(self.gate(x_flat), dim=-1)
++        # STUDY: 沿 E 选择 K 个专家，权重与索引均 [N,K]；索引离散不直接可微。
+         topk_weight, topk_idx = torch.topk(scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False)
+         if self.config.norm_topk_prob:
+             if self.config.num_experts_per_tok > 1: 
++                # STUDY: [N,K] / [N,1] 广播，选中专家概率重新归一化；epsilon 防止除零。
+                 topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
+             else:
++                # STUDY: 对输入 detach 避免该支路梯度回 x，但 gate 参数仍有梯度；取 top1 [N,1]。
+                 top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1), k=1, dim=-1, sorted=False)[0]
++                # STUDY: straight-through：前向恒为1，反向保留 top1 梯度；硬路由的近似，不是普通 argmax 可微。
+                 topk_weight = top1 - top1.detach() + 1.0 # k=1: 1.0 forward on purpose, gradient via straight-through
++        # STUDY: 初始化 [N,D] 聚合缓冲，每个 token 可能被多个 expert 累加。
+         y = torch.zeros_like(x_flat)
+         for i, expert in enumerate(self.experts):
++            # STUDY: 布尔 [N,K]，标明哪个 token 的哪次路由指向当前 expert。
+             mask = (topk_idx == i)
+             if mask.any():
++                # STUDY: 沿 K 做 any → [N]，nonzero/flatten → [Ni]，索引该专家的 token。
+                 token_idx = mask.any(dim=-1).nonzero().flatten()
++                # STUDY: 取 Ni 个选中权重 → [Ni,1]，广播 expert 输出的 D 轴。
+                 weight = topk_weight[mask].view(-1, 1)
++                # STUDY: expert(x_flat[token_idx]) [Ni,D] × weight [Ni,1]；按原 token 索引累加 [N,D]，维持路由的 token 顺序。
+                 y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
+             elif self.training:
++                # STUDY: 空 expert 的零值依赖保持参数在训练图中；对 DDP unused parameter 有意义，不增加数值输出。
+                 y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
+         if self.training and self.config.router_aux_loss_coef > 0:
++            # STUDY: [N,K]→[N,K,E]，沿 N 平均得到 [K,E]；表示每个 slot 的专家负载。
+             load = F.one_hot(topk_idx, self.config.num_experts).float().mean(0)
++            # STUDY: scores.mean(0) [E] 广播 [K,E]，负载×概率求和并缩放；标量辅助梯度用于均衡专家。
+             self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
+         else:
+             self.aux_loss = scores.new_zeros(1).squeeze()
++        # STUDY: [N,D]→[B,T,D]，恢复残差需要的 token 布局。
+         return y.view(batch_size, seq_len, hidden_dim)
+ 
++# STUDY: 单层 decoder：RMSNorm→attention→残差→RMSNorm→FFN/MoE→残差；cache 仅来自 attention。
+ class MiniMindBlock(nn.Module):
++    # STUDY: 构造一个 decoder 层：两个 RMSNorm、Attention 和 dense/MoE MLP；layer_id 用于结构定位。
+     def __init__(self, layer_id: int, config: MiniMindConfig):
+         super().__init__()
+         self.self_attn = Attention(config)
+@@ -188,41 +270,55 @@ class MiniMindBlock(nn.Module):
+         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
+ 
++    # STUDY: hidden_states [B,T,D]；两个残差均同形；present KV 形状见 Attention.forward。
+     def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
++        # STUDY: 保留 pre-norm 前的输入用于残差；不应误把 norm 后张量加回。
+         residual = hidden_states
+         hidden_states, present_key_value = self.self_attn(
+             self.input_layernorm(hidden_states), position_embeddings,
+             past_key_value, use_cache, attention_mask
+         )
++        # STUDY: attention 输出 [B,T,D] + 残差，原地操作；梯度经恒等路径回传。
+         hidden_states += residual
++        # STUDY: FFN/MoE 输出 [B,T,D] 与 residual 相加，保留 token/hidden 轴。
+         hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+         return hidden_states, present_key_value
+ 
++# STUDY: 主干模型：ID→embedding→位置表切片→逐层 block→最终 RMSNorm；返回 hidden/cache/aux_loss。
+ class MiniMindModel(nn.Module):
++    # STUDY: 构造 embedding、L 个 block、最终 norm 与非持久 RoPE buffers；词表 ID、D、L 和位置范围由 config 决定。
+     def __init__(self, config: MiniMindConfig):
+         super().__init__()
+         self.config = config
+         self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
++        # STUDY: 词表参数 [V,D]；input_ids int64 [B,T] 查表得到 [B,T,D]。
+         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+         self.dropout = nn.Dropout(config.dropout)
+         self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
+         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
++        # STUDY: 位置表不参与优化器；persistent=False 不写入 state_dict，随 model.to(device) 移动。
+         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
++        # STUDY: 位置表不参与优化器；persistent=False 不写入 state_dict，随 model.to(device) 移动。
+         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+ 
++    # STUDY: 输入 [B,T]；past 为 L 层 (K,V) 或 None，输出 [B,T,D]、L 个 present、标量 aux_loss。
+     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
+         batch_size, seq_length = input_ids.shape
+         if hasattr(past_key_values, 'layers'): past_key_values = None
+         past_key_values = past_key_values or [None] * len(self.layers)
++        # STUDY: 从第0层 KV 的序列轴取 S，后续所有层位置同步；无历史从0开始。
+         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
++        # STUDY: [B,T] int64 → [B,T,D] float；训练 dropout。
+         hidden_states = self.dropout(self.embed_tokens(input_ids))
+         # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
+         if self.freqs_cos[0, 0] == 0:
+             freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
+             self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
++        # STUDY: 位置表 [max_pos,Dh] 截取 [S:S+T]→[T,Dh]；必须不越界。
+         position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+         presents = []
++        # STUDY: 逐层串行，每层 hidden [B,T,D]，独立 KV；不是对 layer 轴并行。
+         for layer, past_key_value in zip(self.layers, past_key_values):
+             hidden_states, present = layer(
+                 hidden_states,
+@@ -233,59 +329,81 @@ class MiniMindModel(nn.Module):
+             )
+             presents.append(present)
+         hidden_states = self.norm(hidden_states)
++        # STUDY: MoE 层标量求和；dense 返回同 device/dtype 的0，trainer 决定加入总 loss。
+         aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
+         return hidden_states, presents, aux_loss
+ 
++# STUDY: 训练/生成接口：主干 hidden→词表 logits；labels 存在才算 CE；返回含 loss/aux/cache 的对象。
+ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
+     config_class = MiniMindConfig
+     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
++    # STUDY: 构造主干和 LM head [V,D]，可绑定词嵌入权重，再由 Transformers post_init 完成初始化流程。
+     def __init__(self, config: MiniMindConfig = None):
+         self.config = config or MiniMindConfig()
+         super().__init__(self.config)
+         self.model = MiniMindModel(self.config)
+         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
++        # STUDY: embedding 与 head [V,D] 共享同一参数；参数统计不可重复计算。
+         if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
+         self.post_init()
+ 
++    # STUDY: input_ids/labels [B,T]；全 logits [B,T,V]；logits_to_keep 用于生成或 logprob 提取，训练标签时必须保持对齐。
+     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
+         hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
++        # STUDY: 仅保留最后 n 个 hidden 位置降低 LM head 开销；n=0 切片从0开始即全序列。
+         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
++        # STUDY: [B,T',D] @ [D,V] → [B,T',V]，最后轴类别分数，不是概率。
+         logits = self.lm_head(hidden_states[:, slice_indices, :])
+         loss = None
+         if labels is not None:
++            # STUDY: logits [B,T,V]→[B,T-1,V]；labels [B,T]→[B,T-1]，当前位置预测下一 token；contiguous 便于后续 view，可能复制。
+             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
++            # STUDY: view 合并 B/T：[B(T-1),V] 与 [B(T-1)]；ignore_index=-100，按有效目标平均；全忽略可能 NaN。
+             loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+     
+     # https://github.com/jingyaogong/minimind/discussions/611
+     @torch.inference_mode()
++    # STUDY: 自回归循环：prefill 整段 → 只输入未缓存 token → logits 采样 → 追加 token → EOS/上限停止。no grad，缓存仍占显存；temperature 必须正且有限。
+     def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, **kwargs):
+         if do_sample and not 0 < temperature < math.inf: raise ValueError("Sampling temperature must be finite and positive")
++        # STUDY: [B,T]→[B*num_return_sequences,T]；repeat 是整 batch 复制，注意与 repeat_interleave 的顺序差异。
+         input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
+         attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
+         past_key_values = kwargs.pop("past_key_values", None)
++        # STUDY: 每条序列独立完成状态 [B'] bool；循环停止条件为所有序列完成或上限。
+         finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+         if streamer: streamer.put(input_ids.cpu())
+         for _ in range(max_new_tokens):
++            # STUDY: 缓存序列长度 S；下次仅计算 input_ids[:,S:]，避免重复 prefill。
+             past_len = past_key_values[0][0].shape[1] if past_key_values else 0
++            # STUDY: 输入未缓存段 [B',Tnew]，沿序列轴切片；cache 加速 decode。
+             outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache, **kwargs)
++            # STUDY: 生成后为下一 token 扩展 mask [B',T]→[B',T+1]。
+             attention_mask = torch.cat([attention_mask, attention_mask.new_ones(attention_mask.shape[0], 1)], -1) if attention_mask is not None else None
++            # STUDY: 选最后一个 query [B',V]；温度缩放 logits 仅用于采样。
+             logits = outputs.logits[:, -1] / temperature if do_sample else outputs.logits[:, -1]
+             if repetition_penalty != 1.0:
+                 for i in range(input_ids.shape[0]):
+                     seen = torch.unique(input_ids[i]); score = logits[i, seen]; logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+             if do_sample and top_k > 0:
++                # STUDY: 按最后轴保留 top-k 候选，其他 -inf；k 不应超过 V。
+                 logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+             if do_sample and top_p < 1.0:
++                # STUDY: 按 V 轴排序，同时保留原词表索引；为 top-p 累计概率做准备。
+                 sorted_logits, sorted_indices = torch.sort(logits, descending=True)
++                # STUDY: 按概率降序累积，阈值以上候选屏蔽；后续移位保留跨阈值的第一个 token。
+                 mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                 logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
++            # STUDY: 从 [B',V] 分布采 1 个 ID，或 argmax；输出 [B',1]。
+             next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
+             if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
++            # STUDY: 沿序列轴追加一个 ID [B',T+1]；不更新模型参数。
+             input_ids = torch.cat([input_ids, next_token], dim=-1)
+             past_key_values = outputs.past_key_values if use_cache else None
+             if streamer: streamer.put(next_token.cpu())
+             if eos_token_id is not None:
++                # STUDY: [B',1] squeeze→[B']，EOS 标志按序列累积。
+                 finished |= next_token.squeeze(-1).eq(eos_token_id)
+                 if finished.all(): break
+         if streamer: streamer.end()
+diff --git a/scripts/chat_api.py b/scripts/chat_api.py
+index 6859ec5dc2581f89d90694a643f7b59fbb2d668e..3ba83dcde435eeb758815590a55187b70bbd6928 100644
+--- a/scripts/chat_api.py
++++ b/scripts/chat_api.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: OpenAI-compatible API 客户端演示：构造消息→发送请求→读取流式或非流式回复。不是训练入口，不包含模型张量；需用户自行启动可信服务，注意 endpoint 与认证。
+ from openai import OpenAI
+ 
+ client = OpenAI(
+@@ -14,6 +17,7 @@ while True:
+     response = client.chat.completions.create(
+         model="minimind-local:latest",
+         messages=conversation_history[-(history_messages_num or 1):],
++        # STUDY: 决定服务器返回普通响应或 SSE 流；两种消费方式不能混用。
+         stream=stream,
+         temperature=0.8,
+         max_tokens=2048,
+@@ -23,6 +27,7 @@ while True:
+     if not stream:
+         if not response.choices or response.choices[0].message is None:
+             raise ValueError("LLM returned empty or filtered response")
++        # STUDY: 非流式响应从 choices 取文本；实际应检查空 choices 与错误状态。
+         assistant_res = response.choices[0].message.content
+         print('[A]: ', assistant_res)
+     else:
+diff --git a/scripts/convert_model.py b/scripts/convert_model.py
+index 9771ca65cc7d17e90fa3c047a7dca2b5ee25a585..bb4ed6dc1cc0ece67ff3029dafcb748d621875cd 100644
+--- a/scripts/convert_model.py
++++ b/scripts/convert_model.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: 模型产物转换：原生 torch state_dict→Transformers 模型/配置/tokenizer，或反向转换、LoRA merge、模板文件转换。形状/参数名/词表映射必须一致；转换是离线文件操作，不等价训练或量化。
+ import os
+ import sys
+ import json
+@@ -13,13 +16,16 @@ from model.model_lora import apply_lora, merge_lora
+ 
+ warnings.filterwarnings('ignore', category=UserWarning)
+ 
++# STUDY: 加载原生 MiniMind 权重到对应架构，转换 dtype 并导出 Transformers 兼容格式；验证配置与 tokenizer 同步。
+ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=torch.float16):
+     MiniMindConfig.register_for_auto_class()
+     MiniMindForCausalLM.register_for_auto_class("AutoModelForCausalLM")
+     lm_model = MiniMindForCausalLM(lm_config)
+     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
++    # STUDY: 可信 checkpoint 读取，map_location 决定初始内存位置；可能占用完整模型大小。
+     state_dict = torch.load(torch_path, map_location=device)
+     lm_model.load_state_dict(state_dict, strict=False)
++    # STUDY: 参数 dtype 转换，FP16 与 INT8/INT4 量化不是一回事。
+     lm_model = lm_model.to(dtype)  # 转换模型权重精度
+     model_params = sum(p.numel() for p in lm_model.parameters() if p.requires_grad)
+     print(f'模型参数: {model_params / 1e6} 百万 = {model_params / 1e9} B (Billion)')
+@@ -37,8 +43,10 @@ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=tor
+ 
+ 
+ # QwenForCausalLM/LlamaForCausalLM结构兼容生态
++# STUDY: 映射到兼容架构；MoE 权重布局可能不同，不能仅凭参数名相似判断兼容。
+ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float16):
+     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
++    # STUDY: 可信 checkpoint 读取，map_location 决定初始内存位置；可能占用完整模型大小。
+     state_dict = torch.load(torch_path, map_location=device)
+     common_config = {
+         "vocab_size": lm_config.vocab_size,
+@@ -71,6 +79,7 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
+         qwen_model = Qwen3MoeForCausalLM(qwen_config)
+         # ======= transformers-5.0的兼容低版本写法 =======
+         if int(transformers.__version__.split('.')[0]) >= 5:
++            # STUDY: 选择并映射模型参数；MoE expert 张量需按目标布局堆叠，检查 expert 轴顺序。
+             new_sd = {k: v for k, v in state_dict.items() if 'experts.' not in k or 'gate.weight' in k}
+             for l in range(lm_config.num_hidden_layers):
+                 p = f'model.layers.{l}.mlp.experts'
+@@ -79,6 +88,7 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
+             state_dict = new_sd
+ 
+     qwen_model.load_state_dict(state_dict, strict=True)
++    # STUDY: 目标模型参数转精度；导出后需对比同一 input logits。
+     qwen_model = qwen_model.to(dtype)  # 转换模型权重精度
+     qwen_model.save_pretrained(transformers_path)
+     model_params = sum(p.numel() for p in qwen_model.parameters() if p.requires_grad)
+@@ -96,15 +106,18 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
+     print(f"模型已保存为 Transformers 格式: {transformers_path}")
+ 
+ 
++# STUDY: 加载 Transformers 格式并保存 torch 权重；保留模型结构元数据与词表契约。
+ def convert_transformers2torch(transformers_path, torch_path):
+     model = AutoModelForCausalLM.from_pretrained(transformers_path, trust_remote_code=True)
+     torch.save({k: v.cpu().half() for k, v in model.state_dict().items()}, torch_path)
+     print(f"模型已保存为 PyTorch 格式: {torch_path}")
+ 
+ 
++# STUDY: 加载 base 与 LoRA，合并 ΔW，输出推理权重；rank/scaling 要与训练一致。
+ def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_rank=16):
+     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+     lm_model = MiniMindForCausalLM(lm_config).to(device)
++    # STUDY: 可信 checkpoint 读取，map_location 决定初始内存位置；可能占用完整模型大小。
+     state_dict = torch.load(base_torch_path, map_location=device)
+     lm_model.load_state_dict(state_dict, strict=False)
+     apply_lora(lm_model, rank=lora_rank)
+@@ -112,12 +125,14 @@ def convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path, lora_
+     print(f"LoRA 已合并并保存为基模结构 PyTorch 格式: {merged_torch_path}")
+ 
+ 
++# STUDY: 将 Jinja 模板编码为 JSON 字符串，正确处理换行/转义。
+ def convert_jinja_to_json(jinja_path):
+     with open(jinja_path, 'r') as f: template = f.read()
+     escaped = json.dumps(template)
+     print(f'"chat_template": {escaped}')
+ 
+ 
++# STUDY: 从配置恢复模板，检查内容一致；不涉及梯度。
+ def convert_json_to_jinja(json_file_path, output_path):
+     with open(json_file_path, 'r') as f: config = json.load(f)
+     template = config['chat_template']
+diff --git a/scripts/eval_toolcall.py b/scripts/eval_toolcall.py
+index b32670122e55690621b874e57be7258981b2c46c..d2711d9f3a7d98773c52fab361d40b9157d6f0c9 100644
+--- a/scripts/eval_toolcall.py
++++ b/scripts/eval_toolcall.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: 工具调用评估：测试 case→模型或 API→解析结构化 tool calls→执行受控工具→下一轮/评估。重点是 schema、参数正确性、回合完成率，而不仅是自然语言像不像。
+ import os
+ import sys
+ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+@@ -39,6 +42,7 @@ MOCK_RESULTS = {
+ 
+ TOOL_MAP = {t["function"]["name"]: t for t in TOOLS}
+ 
++# STUDY: 按工具名选择 schema 集合，工具列表是模型可用操作的边界。
+ def get_tools(names):
+     return [TOOL_MAP[n] for n in names]
+ 
+@@ -54,11 +58,13 @@ TEST_CASES = [
+ ]
+ 
+ 
++# STUDY: 根据参数加载 tokenizer/模型/权重；结构配置必须与训练一致。仅加载可信本地权重与代码。返回模型及 tokenizer，具体路径以本函数为准。
+ def init_model(args):
+     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
+         model = MiniMindForCausalLM(MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe)))
+         moe_suffix = '_moe' if args.use_moe else ''
++        # STUDY: 按权重前缀、hidden_size、MoE suffix 解析 .pth 路径；不是自动识别全部架构。
+         ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
+     else:
+@@ -68,6 +74,7 @@ def init_model(args):
+     return model.eval().to(args.device), tokenizer
+ 
+ 
++# STUDY: 识别结构化调用边界并解析；无效 JSON 应按失败处理，不能执行任意字符串。
+ def parse_tool_calls(text):
+     matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
+     calls = []
+@@ -79,6 +86,7 @@ def parse_tool_calls(text):
+     return calls
+ 
+ 
++# STUDY: 从文本提取工具 JSON；解析、字段和参数校验是独立步骤。
+ def parse_tool_call_from_text(content):
+     pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
+     matches = re.findall(pattern, content, re.DOTALL)
+@@ -97,6 +105,7 @@ def parse_tool_call_from_text(content):
+     return tool_calls if tool_calls else None
+ 
+ 
++# STUDY: 解析后按允许的工具分发；本地教学工具并非任意操作执行器。
+ def execute_tool(call, arguments=None):
+     name = call.get("name", "") if isinstance(call, dict) else call
+     try:
+@@ -113,24 +122,32 @@ def execute_tool(call, arguments=None):
+         return {"error": f"工具执行失败: {str(e)[:80]}"}
+ 
+ 
++# STUDY: 输入 messages/tools→模板→[1,T] IDs→生成→新增文本；不更新权重。
+ def generate(model, tokenizer, messages, tools, args):
++    # STUDY: 流式 decoder 消费生成 token；skip_prompt 等参数避免重复输出输入，需保证结束通知。
+     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
++    # STUDY: 在 prompt 中提供工具 schema；add_generation_prompt 标记 assistant 开始。
+     input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=False)
++    # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+     inputs = tokenizer(input_text, return_tensors="pt", truncation=True).to(args.device)
+     st = time.time()
+     print('🧠: ', end='')
++    # STUDY: 自回归生成 [B,T+R]，推理无需训练梯度；限制新 token 数，cache 与采样参数影响性能/输出。
+     generated_ids = model.generate(
+         inputs["input_ids"], attention_mask=inputs["attention_mask"],
+         max_new_tokens=args.max_new_tokens, do_sample=True, streamer=streamer,
+         pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
+         top_p=args.top_p, temperature=args.temperature
+     )
++    # STUDY: 切掉前 T 个 prompt token，只解码新生成 R 个 token；特殊标记处理影响 tool parser。
+     response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
++    # STUDY: 生成 token 数 = 输出长度−输入长度；不能以字符数代替 token 数。
+     gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
+     print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s') if args.show_speed else print()
+     return response
+ 
+ 
++# STUDY: 通过配置的客户端调用兼容 API；流式与完整 JSON 可能有不同字段。
+ def chat_api(client, messages, tools, args, stream=True):
+     response = client.chat.completions.create(
+         model=args.api_model, messages=messages, tools=tools,
+@@ -175,6 +192,7 @@ def chat_api(client, messages, tools, args, stream=True):
+     return content, tool_calls
+ 
+ 
++# STUDY: 单个测试问题的交互闭环；记录调用、结果和最终回复，便于失败定位。
+ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+     messages = [{"role": "user", "content": prompt}]
+     while True:
+@@ -200,6 +218,7 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
+ 
+ 
++# STUDY: CLI/应用入口：加载模型→构造 prompt→生成→解码/评估。
+ def main():
+     parser = argparse.ArgumentParser(description="MiniMind ToolCall评测")
+     parser.add_argument('--backend', default='local', choices=['local', 'api'], type=str, help="推理后端（local=本地模型，api=OpenAI兼容接口）")
+diff --git a/scripts/serve_openai_api.py b/scripts/serve_openai_api.py
+index e347943226ec25ede711a44158796cff7c964fb8..3cfbefe87ee77f861fbb72a3d55ad5f0402af69c 100644
+--- a/scripts/serve_openai_api.py
++++ b/scripts/serve_openai_api.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: FastAPI 兼容服务：加载模型→ChatRequest→模板/分词→生成→流式队列/SSE 或完整响应→tool call 解析。此教学服务不等同 vLLM 调度、鉴权或高并发生产系统。
+ import argparse
+ import json
+ import re
+@@ -25,10 +28,12 @@ warnings.filterwarnings('ignore')
+ app = FastAPI()
+ 
+ 
++# STUDY: 根据参数加载 tokenizer/模型/权重；结构配置必须与训练一致。仅加载可信本地权重与代码。返回模型及 tokenizer，具体路径以本函数为准。
+ def init_model(args):
+     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
+         moe_suffix = '_moe' if args.use_moe else ''
++        # STUDY: 按权重前缀、hidden_size、MoE suffix 解析 .pth 路径；不是自动识别全部架构。
+         ckp = f'../{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+         model = MiniMindForCausalLM(MiniMindConfig(
+             hidden_size=args.hidden_size,
+@@ -48,6 +53,7 @@ def init_model(args):
+     return model.eval().to(device), tokenizer
+ 
+ 
++# STUDY: 定义请求字段与默认值；调用方应限制 prompt/生成预算。
+ class ChatRequest(BaseModel):
+     model: str
+     messages: list
+@@ -59,6 +65,7 @@ class ChatRequest(BaseModel):
+     open_thinking: bool = False
+     chat_template_kwargs: dict = None
+     
++    # STUDY: 将请求中的开关转为布尔模板控制，不保证模型实际行为。
+     def get_open_thinking(self) -> bool:
+         """兼容多种方式开启 thinking"""
+         if self.open_thinking:
+@@ -69,18 +76,21 @@ class ChatRequest(BaseModel):
+         return False
+ 
+ 
++# STUDY: 把模型解码文本送到 queue；生成线程与 HTTP 响应消费者之间的桥梁。
+ class CustomStreamer(TextStreamer):
+     def __init__(self, tokenizer, queue):
+         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
+         self.queue = queue
+         self.tokenizer = tokenizer
+ 
++    # STUDY: 收到解码片段后写入队列；stream_end 是终止信号，异常/取消也需避免阻塞。
+     def on_finalized_text(self, text: str, stream_end: bool = False):
+         self.queue.put(text)
+         if stream_end:
+             self.queue.put(None)
+ 
+ 
++# STUDY: 解析工具调用/思考标记与自然语言；仅结构化解析，不应直接执行模型文本。
+ def parse_response(text):
+     reasoning_content = None
+     think_match = re.search(r'<think>(.*?)</think>', text, re.DOTALL)
+@@ -103,14 +113,19 @@ def parse_response(text):
+     return text.strip(), reasoning_content, tool_calls or None
+ 
+ 
++# STUDY: messages→模板→device IDs→生成线程→队列→SSE chunks；需要处理生产/消费速度差和资源释放。
+ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
+     try:
++        # STUDY: 将角色、工具定义、思考开关及生成提示序列化，必须与训练模板一致。
+         new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
++        # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
+ 
+         queue = Queue()
++        # STUDY: 流式 decoder 消费生成 token；skip_prompt 等参数避免重复输出输入，需保证结束通知。
+         streamer = CustomStreamer(tokenizer, queue)
+ 
++        # STUDY: 生成线程内调用模型；并发使用同一模型、异常传播、取消需实测。
+         def _generate():
+             try:
+                 model.generate(
+@@ -200,6 +215,7 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
+ 
+ 
+ @app.post("/v1/chat/completions")
++# STUDY: HTTP handler；根据 stream 参数选择流式或一次性响应，返回模型生成结果。
+ def chat_completions(request: ChatRequest):
+     try:
+         if request.stream:
+@@ -215,6 +231,7 @@ def chat_completions(request: ChatRequest):
+                 media_type="text/event-stream"
+             )
+         else:
++            # STUDY: 将角色、工具定义、思考开关及生成提示序列化，必须与训练模板一致。
+             new_prompt = tokenizer.apply_chat_template(
+                 request.messages,
+                 tokenize=False,
+@@ -222,8 +239,10 @@ def chat_completions(request: ChatRequest):
+                 tools=request.tools or None,
+                 open_thinking=request.get_open_thinking()
+             )
++            # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+             inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
+             with torch.no_grad():
++                # STUDY: 自回归生成 [B,T+R]，推理无需训练梯度；限制新 token 数，cache 与采样参数影响性能/输出。
+                 generated_ids = model.generate(
+                     inputs["input_ids"],
+                     max_new_tokens=request.max_tokens,
+@@ -234,6 +253,7 @@ def chat_completions(request: ChatRequest):
+                     top_p=request.top_p,
+                     temperature=request.temperature
+                 )
++                # STUDY: 去掉 input prompt 对应的 token 前缀，解码新增 token。
+                 answer = tokenizer.decode(generated_ids[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+             content, reasoning_content, tool_calls = parse_response(answer)
+             message = {"role": "assistant", "content": content}
+diff --git a/scripts/web_demo.py b/scripts/web_demo.py
+index 719a07cb3bb05f3a0a73eb0563a2e70c56bcf36a..e4ff31146e5c4eb59013c228eebf155c4e26e8f7 100644
+--- a/scripts/web_demo.py
++++ b/scripts/web_demo.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0。
++# STUDY: Streamlit 演示：加载模型/tokenizer→会话状态→模板→生成线程/streamer→渲染思考与工具调用→追加 observation。UI 状态不等于模型内部 KV cache；生产部署需额外限流/隔离。
+ import random
+ import re
+ import json
+@@ -103,6 +106,7 @@ LANG_TEXTS = {
+     }
+ }
+ 
++# STUDY: 读取 UI 本地化文案。
+ def get_text(key):
+     lang = st.session_state.get('lang', 'en')
+     return LANG_TEXTS.get(lang, {}).get(key, LANG_TEXTS['zh'].get(key, key))
+@@ -125,6 +129,7 @@ TOOL_SHORT_NAMES = {
+     'get_exchange_rate': '汇率', 'translate_text': '翻译'
+ }
+ 
++# STUDY: 解析后按允许的工具分发；本地教学工具并非任意操作执行器。
+ def execute_tool(tool_name, args):
+     import datetime
+     try:
+@@ -150,9 +155,11 @@ def execute_tool(tool_name, args):
+         return {"error": str(e)}
+ 
+ 
++# STUDY: 展示层解析思考/工具标记，区分流式中未闭合内容；不应把展示 HTML 当训练文本。
+ def process_assistant_content(content, is_streaming=False):
+     # 处理tool_call标签，格式化显示
+     if '<tool_call>' in content:
++        # STUDY: 将 tool call JSON 转展示格式，解析失败需回退。
+         def format_tool_call(match):
+             try:
+                 tc = json.loads(match.group(1))
+@@ -175,6 +182,7 @@ def process_assistant_content(content, is_streaming=False):
+             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{content.strip().replace(chr(10), "<br>")}</div></div></details>'
+ 
+     if '<think>' in content and '</think>' in content:
++        # STUDY: 处理 think 区域展示，完整/流式未结束路径不同。
+         def format_think(match):
+             think_content = match.group(2)
+             if think_content.replace('\n', '').strip():  # 不是全换行
+@@ -183,12 +191,14 @@ def process_assistant_content(content, is_streaming=False):
+         content = re.sub(r'(<think>)(.*?)(</think>)', format_think, content, flags=re.DOTALL)
+ 
+     if '<think>' in content and '</think>' not in content:
++        # STUDY: 处理 think 区域展示，完整/流式未结束路径不同。
+         def format_think_in_progress(match):
+             tc = match.group(1)
+             return f'<details open style="border-left: 2px solid #666; padding-left: 12px; margin: 8px 0;"><summary style="cursor: pointer; color: #888;">思考中...</summary><div style="color: #aaa; font-size: 0.95em; margin-top: 8px; max-height: 100px; overflow-y: auto; display: flex; flex-direction: column-reverse;"><div style="margin-bottom: auto;">{tc.strip().replace(chr(10), "<br>")}</div></div></details>'
+         content = re.sub(r'<think>(.*?)$', format_think_in_progress, content, flags=re.DOTALL)
+ 
+     if '<think>' not in content and '</think>' in content:
++        # STUDY: 处理 think 区域展示，完整/流式未结束路径不同。
+         def format_think_no_start(match):
+             think_content = match.group(1)
+             if think_content.replace('\n', '').strip():
+@@ -200,6 +210,7 @@ def process_assistant_content(content, is_streaming=False):
+ 
+ 
+ @st.cache_resource
++# STUDY: 缓存加载模型和 tokenizer，迁移 device 并 eval；模型配置与权重需匹配。
+ def load_model_tokenizer(model_path):
+     model = AutoModelForCausalLM.from_pretrained(
+         model_path,
+@@ -214,11 +225,13 @@ def load_model_tokenizer(model_path):
+     return model, tokenizer
+ 
+ 
++# STUDY: 清理会话消息状态，不代表立即释放模型显存。
+ def clear_chat_messages():
+     del st.session_state.messages
+     del st.session_state.chat_messages
+ 
+ 
++# STUDY: 初始化 UI 会话列表与控制字段。
+ def init_chat_messages():
+     if "messages" in st.session_state:
+         for i, message in enumerate(st.session_state.messages):
+@@ -235,6 +248,7 @@ def init_chat_messages():
+ 
+     return st.session_state.messages
+ 
++# STUDY: 从指定历史位置重建对话，避免旧回复成为新 prompt 的一部分。
+ def regenerate_answer(index):
+     st.session_state.messages.pop()
+     st.session_state.chat_messages.pop()
+@@ -304,6 +318,7 @@ st.markdown(
+ )
+ 
+ 
++# STUDY: 设置生成随机性；设备/版本仍可能不完全确定。
+ def setup_seed(seed):
+     random.seed(seed)
+     np.random.seed(seed)
+@@ -314,6 +329,7 @@ def setup_seed(seed):
+     torch.backends.cudnn.benchmark = False
+ 
+ 
++# STUDY: CLI/应用入口：加载模型→构造 prompt→生成→解码/评估。
+ def main():
+     model, tokenizer = load_model_tokenizer(model_path)
+ 
+@@ -355,15 +371,19 @@ def main():
+         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
+         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
+         st.session_state.chat_messages = sys_prompt + st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
++        # STUDY: 构造模板参数，是否启用 tools/thinking 影响 token 序列。
+         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+         if st.session_state.get('enable_thinking', False):
+             template_kwargs["open_thinking"] = True
+         if tools:
+             template_kwargs["tools"] = tools
++        # STUDY: 将角色、工具定义、思考开关及生成提示序列化，必须与训练模板一致。
+         new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
+ 
++        # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
+ 
++        # STUDY: 流式 decoder 消费生成 token；skip_prompt 等参数避免重复输出输入，需保证结束通知。
+         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+         generation_kwargs = {
+             "input_ids": inputs.input_ids,
+@@ -402,8 +422,11 @@ def main():
+                     pass
+             full_answer += "\n" + "\n".join(tool_results) + "\n"
+             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
++            # STUDY: 将角色、工具定义、思考开关及生成提示序列化，必须与训练模板一致。
+             new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
++            # STUDY: 文本编码为 input_ids int64 [B,T] 和 attention_mask [B,T] 并迁移 device；不是 embedding。
+             inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
++            # STUDY: 流式 decoder 消费生成 token；skip_prompt 等参数避免重复输出输入，需保证结束通知。
+             streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+             generation_kwargs["input_ids"] = inputs.input_ids
+             generation_kwargs["attention_mask"] = inputs.attention_mask
+diff --git a/trainer/rollout_engine.py b/trainer/rollout_engine.py
+index 272522c9ef5a2c27c788af4d686599d6a84c19a1..ef97243f75c173734db6898e69acd02c16e69992 100644
+--- a/trainer/rollout_engine.py
++++ b/trainer/rollout_engine.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: RL rollout 抽象：prompt tensor→生成 completion→记录 old per-token logp 与实际 mask→RolloutResult；Torch 后端复用模型，SGLang 后端通过服务、共享 checkpoint 同步。B=prompt 数，G=生成数，P/R=长度，N=B*G。调用者 PPO/GRPO/Agent。
+ """
+ # 如果使用sglang加速，需通过以下命令首先启动（transformers格式）模型：
+ python -m sglang.launch_server --model-path ./minimind-3 --attention-backend triton --host 0.0.0.0 --port 8998
+@@ -21,11 +24,14 @@ from transformers import AutoTokenizer
+ 
+ 
+ # ===== 计算每个 token 的 logprob =====
++# STUDY: 输入 [N,T] ID、n_keep、可选 mask；只计算尾部 n_keep 个实际目标的 logprob [N,n_keep]，不再次采样。
+ def compute_per_token_logps(model, input_ids: Tensor, n_keep: int, attention_mask: Optional[Tensor] = None) -> Tensor:
+     if n_keep <= 0:
+         return input_ids.new_empty((input_ids.size(0), 0), dtype=torch.float32)
+     unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
++    # STUDY: inference-mode tensor 可能不能保存到 backward，clone 得到可供训练图使用的普通 tensor。
+     input_ids = input_ids.detach().clone() if input_ids.is_inference() else input_ids
++    # STUDY: 请求最后 n_keep+1 个位置，再去末位得到 [N,n_keep,V]，使每个预测与实际下一 token 对齐。
+     logits = unwrapped(input_ids, attention_mask=attention_mask, logits_to_keep=n_keep + 1).logits[:, :-1, :]
+     per_token_logps = []
+     for logits_row, ids_row in zip(logits, input_ids[:, -n_keep:]):
+@@ -38,6 +44,7 @@ def compute_per_token_logps(model, input_ids: Tensor, n_keep: int, attention_mas
+ 
+ # ===== Rollout 结果 =====
+ @dataclass
++# STUDY: rollout 数据契约：生成 ID、completion ID/logp/mask 和解码文本；训练器依此对齐旧策略与实际动作。
+ class RolloutResult:
+     output_ids: Tensor
+     completion_ids: Tensor
+@@ -48,19 +55,23 @@ class RolloutResult:
+ 
+ 
+ # ===== Rollout 引擎抽象基类 =====
++# STUDY: 定义 rollout/update_policy 抽象接口，训练器不应依赖具体生成后端。
+ class RolloutEngine(ABC):
+     tokenizer = None
+     
+     @abstractmethod
++    # STUDY: 输入 [B,P] ID 和 mask，每 prompt 生成 G 条，输出 N=B*G 条 completion；具体后端负责排列、padding 与 logprob。
+     def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+         pass
+     
+     @abstractmethod
++    # STUDY: 同步可训练 policy；Torch 共享引用，外部服务可能需要导出权重/刷新缓存。
+     def update_policy(self, model: torch.nn.Module):
+         pass
+ 
+ 
+ # ===== PyTorch 原生推理引擎 =====
++# STUDY: 本地 torch generate 与 logprob 计算，便于单机正确性验证。
+ class TorchRolloutEngine(RolloutEngine):
+     def __init__(self, policy_model: torch.nn.Module, tokenizer, device: str = "cuda", autocast_ctx=None):
+         self.policy_model = policy_model
+@@ -68,12 +79,15 @@ class TorchRolloutEngine(RolloutEngine):
+         self.device = device
+         self.autocast_ctx = autocast_ctx
+     
++    # STUDY: 输入 [B,P] ID 和 mask，每 prompt 生成 G 条，输出 N=B*G 条 completion；具体后端负责排列、padding 与 logprob。
+     def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+         model = self.policy_model.module if isinstance(self.policy_model, DistributedDataParallel) else self.policy_model
+         ctx = self.autocast_ctx if self.autocast_ctx else nullcontext()
+         with torch.no_grad(), ctx:
+             output_ids = model.generate(
++                # STUDY: [B,P]→[B*G,P]，同 prompt G 条连续，区别于 repeat 整 batch。
+                 input_ids=prompt_ids.repeat_interleave(num_generations, dim=0),
++                # STUDY: 按相同 batch 顺序复制 mask。
+                 attention_mask=attention_mask.repeat_interleave(num_generations, dim=0),
+                 max_new_tokens=max_new_tokens,
+                 do_sample=True,
+@@ -84,18 +98,22 @@ class TorchRolloutEngine(RolloutEngine):
+             ).clone()  # [B*num_gen, P+R]
+             prompt_len = prompt_ids.size(1)
+             completion_ids = output_ids[:, prompt_len:]  # [B*num_gen, R]
++            # STUDY: prompt mask [N,P] 与 completion mask 构造 [N,P+R]；真实 response 长度另由 completion mask 表达。
+             full_mask = torch.cat([attention_mask.repeat_interleave(num_generations, dim=0), attention_mask.new_ones(output_ids.size(0), completion_ids.size(1))], dim=1)
++            # STUDY: 对已生成 token 重算 logp，[N,R]；采样温度/过滤后的分布与原 policy logp 定义需一致性核查。
+             per_token_logps = compute_per_token_logps(self.policy_model, output_ids, completion_ids.size(1), attention_mask=full_mask)
+         completions = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+         return RolloutResult(output_ids, completion_ids, per_token_logps, completions,
+                              prompt_ids.new_full((output_ids.size(0),), prompt_len),
+                              attention_mask.new_ones(output_ids.size(0), completion_ids.size(1)))
+     
++    # STUDY: 同步可训练 policy；Torch 共享引用，外部服务可能需要导出权重/刷新缓存。
+     def update_policy(self, model: torch.nn.Module):
+         self.policy_model = model
+ 
+ 
+ # ===== SGLang HTTP API 推理引擎 =====
++# STUDY: 通过外部推理服务请求生成/返回 logprob；依赖网络、服务版本、tokenizer 和权重同步。
+ class SGLangRolloutEngine(RolloutEngine):
+     def __init__(self, base_url: str, model_path: str, shared_ckpt_path: str = "./sglang_ckpt", timeout: int = 120):
+         self.base_url = base_url.rstrip('/')
+@@ -104,12 +122,15 @@ class SGLangRolloutEngine(RolloutEngine):
+         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+         self.http = requests
+     
++    # STUDY: 输入 [B,P] ID 和 mask，每 prompt 生成 G 条，输出 N=B*G 条 completion；具体后端负责排列、padding 与 logprob。
+     def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
+         # 去除左侧 padding tokens，只保留有效 token
+         input_ids_list = []
+         for ids, mask in zip(prompt_ids, attention_mask):
++            # STUDY: 去除左 pad，变长 list 输入服务；保留真实 prompt。
+             valid_ids = ids[mask.bool()].tolist()
+             input_ids_list.append(valid_ids)
++        # STUDY: 按 prompt 连续重复 G 次，确保后续分组 reward 正确。
+         all_input_ids = [ids for ids in input_ids_list for _ in range(num_generations)]
+         
+         payload = {
+@@ -135,6 +156,7 @@ class SGLangRolloutEngine(RolloutEngine):
+         for i, result in enumerate(results):
+             meta = result.get("meta_info", {})
+             completion_ids = meta.get("output_ids", result.get("output_ids", []))
++            # STUDY: 解析服务返回 token logprob；版本字段与长度要校验。
+             raw_logprobs = meta.get("output_token_logprobs", [])
+             
+             logprobs = []
+@@ -145,6 +167,7 @@ class SGLangRolloutEngine(RolloutEngine):
+                     logprobs.append(item)
+             
+             if len(logprobs) < len(completion_ids):
++                # STUDY: 缺失 logp 的填充只是占位，不能默认为可信概率；实际训练需验证 mask 和服务返回完整性。
+                 logprobs = [0.0] * (len(completion_ids) - len(logprobs)) + logprobs
+             elif len(logprobs) > len(completion_ids):
+                 logprobs = logprobs[-len(completion_ids):] if completion_ids else []
+@@ -159,6 +182,7 @@ class SGLangRolloutEngine(RolloutEngine):
+         max_comp_len = max(1, max(len(ids) for ids in all_completion_ids))
+         max_out_len = max(len(ids) for ids in all_input_ids) + max_comp_len
+         
++        # STUDY: 变长序列→定长 tensor；pad_val 用于占位，不代表实际生成。
+         def pad_to_tensor(seqs, max_len, pad_val=0):
+             return torch.tensor([s + [pad_val] * (max_len - len(s)) for s in seqs], device=device)
+         
+@@ -172,6 +196,7 @@ class SGLangRolloutEngine(RolloutEngine):
+             completion_mask=torch.tensor([[1] * len(ids) + [0] * (max_comp_len - len(ids)) for ids in all_completion_ids], device=device),
+         )
+     
++    # STUDY: 同步可训练 policy；Torch 共享引用，外部服务可能需要导出权重/刷新缓存。
+     def update_policy(self, model: torch.nn.Module):
+         ok = True
+         if not dist.is_initialized() or dist.get_rank() == 0:
+@@ -179,6 +204,7 @@ class SGLangRolloutEngine(RolloutEngine):
+                 unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
+                 unwrapped = getattr(unwrapped, '_orig_mod', unwrapped)
+                 abs_path = os.path.abspath(self.shared_ckpt_path)
++                # STUDY: 权重从训练设备搬到 CPU 半精度供服务更新，有 I/O 和精度转换开销。
+                 state_dict = {k: v.detach().half().cpu() for k, v in unwrapped.state_dict().items()}
+                 unwrapped.save_pretrained(abs_path, state_dict=state_dict, safe_serialization=False)
+                 self.tokenizer.save_pretrained(abs_path)
+@@ -193,10 +219,12 @@ class SGLangRolloutEngine(RolloutEngine):
+         if not ok: raise RuntimeError("SGLang update_policy failed")
+         return ok
+     
++    # STUDY: 请求服务清缓存，权重更新后旧 cache 不应继续使用。
+     def flush_cache(self) -> bool:
+         resp = self.http.post(f"{self.base_url}/flush_cache", timeout=30)
+         return resp.status_code == 200
+     
++    # STUDY: 服务健康检查，不等价权重/输出正确性验证。
+     def health(self) -> bool:
+         try:
+             resp = self.http.get(f"{self.base_url}/health", timeout=5)
+@@ -206,6 +234,7 @@ class SGLangRolloutEngine(RolloutEngine):
+ 
+ 
+ # ===== 工厂函数 =====
++# STUDY: 根据类型构建 Torch 或 SGLang 后端；调用者负责所需依赖、设备、URL 与共享路径。
+ def create_rollout_engine(
+     engine_type: str = "torch",
+     policy_model: torch.nn.Module = None,
+diff --git a/trainer/train_agent.py b/trainer/train_agent.py
+index 9d3b8ed451717ff05c601d4d15f8ce2f93cadb75..f6527640293e7020223cd5768d01428c2058354c 100644
+--- a/trainer/train_agent.py
++++ b/trainer/train_agent.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: Agentic RL：消息+工具 schema→多轮 rollout→解析调用→执行允许的教学工具→追加 observation→记录模型动作 mask/old logp→reward→GRPO/CISPO 更新。N=B*G，T=合并会话长度；环境 observation 不是策略动作。仅使用受控工具与有界回合。
+ import os
+ import sys
+ 
+@@ -68,6 +71,7 @@ CHECK_ARGS = {
+ }
+ 
+ # ======== 工具调用解析与执行 ========
++# STUDY: 从模型文本提取结构化 tool call；解析失败应被评估而非执行任意代码。
+ def parse_tool_calls(text):
+     calls = []
+     for m in re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL):
+@@ -82,6 +86,7 @@ def parse_tool_calls(text):
+         calls.append(call)
+     return calls
+ 
++# STUDY: 按受支持工具名和参数执行教学环境；valid_names 限制工具，不能把模型输出当 shell 指令。
+ def execute_tool(name, args, valid_names=None):
+     fn = MOCK_RESULTS.get(name)
+     if not fn: return {"error": f"未知工具: {name}"}
+@@ -93,6 +98,7 @@ def execute_tool(name, args, valid_names=None):
+         return {"error": f"工具执行失败: {str(e)[:80]}"}
+ 
+ # ======== 多轮 Rollout ========
++# STUDY: 单条轨迹：模板化→生成→工具执行/observation→再生成，受 max_turns/max_new_tokens 限制；返回动作/观测与 logp 记录。
+ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+     valid_names = {t['function']['name'] for t in tools} if tools else set()
+     all_outputs = []
+@@ -104,8 +110,10 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
+     unfinished = False
+     open_thinking = random.random() < thinking_ratio
+     for turn in range(max_turns):
++        # STUDY: 将历史消息、工具说明、思考开关编码为下一轮 prompt；不直接作为训练目标。
+         context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=open_thinking)
+         if prompt_ids is None:
++            # STUDY: 生成前文本→ID list [P]；模板标记与 token mask 对齐。
+             prompt_ids = tokenizer(context, add_special_tokens=False)["input_ids"]
+         input_ids = torch.tensor([prompt_ids + response_ids], device=device)
+         rollout_result = rollout_engine.rollout(
+@@ -115,8 +123,10 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
+             max_new_tokens=max_new_tokens,
+             temperature=0.8,
+         )
++        # STUDY: 统计真实生成长度，item 从设备取标量可能同步。
+         valid_len = int(rollout_result.completion_mask[0].sum().item())
+         new_ids = rollout_result.completion_ids[0, :valid_len].tolist()
++        # STUDY: 只截取实际生成动作 logp，与新 token 一一对应。
+         new_logps = rollout_result.per_token_logps[0, :valid_len].tolist()
+         if len(new_ids) != len(new_logps):
+             raise RuntimeError(f"rollout token/logprob length mismatch: {len(new_ids)} vs {len(new_logps)}")
+@@ -134,6 +144,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
+         messages.append(assistant_message)
+         for call in calls:
+             result = execute_tool(call["name"], call["arguments"], valid_names)
++            # STUDY: 工具 observation 序列化并限制长度，避免环境输出无限扩展上下文。
+             result_str = json.dumps(result, ensure_ascii=False)[:2048]  # 防止天文数字撑爆tokenizer
+             messages.append({"role": "tool", "content": result_str})
+ 
+@@ -144,6 +155,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
+         _, found, observation = marked_context.partition(marker)
+         if not found:
+             raise RuntimeError("chat template did not preserve the assistant content boundary")
++        # STUDY: 外部观察 token 可进入上下文，但必须标记为非模型动作，old logp 不应作为策略目标。
+         obs_delta = tokenizer(observation, add_special_tokens=False)["input_ids"]
+         if new_ids and new_ids[-1] == tokenizer.eos_token_id and obs_delta[:1] == [tokenizer.eos_token_id]:
+             obs_delta = obs_delta[1:]
+@@ -157,6 +169,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
+     prompt_ids = prompt_ids or []
+     return final_output, final_context, prompt_ids, response_ids, response_mask, response_old_logps, list(all_outputs), unfinished
+ 
++# STUDY: 按每 prompt 生成 G 条多轮轨迹，维持 B×G 扁平顺序，供组内奖励归一化。
+ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_gen, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+     all_completions = []
+     all_contexts = []
+@@ -181,11 +194,13 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
+     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
+ 
+ # ======== Reward 计算 ========
++# STUDY: 检查答案是否满足 ground truth；规则命中不等价通用事实正确性。
+ def validate_gt_in_text(text, gt_list):
+     text, text_num = str(text), str(text).replace(',', '')
+     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
+     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
+ 
++# STUDY: 结合最终文本、工具使用、ground truth、未完成状态及可选 reward model 得轨迹标量。
+ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
+     rewards = torch.zeros(len(completions), device=device)
+     for idx, response in enumerate(completions):
+@@ -237,6 +252,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
+     return rewards
+ 
+ # ================================ 工具与 Reward = End ================================
++# STUDY: rollout→打包变长轨迹→构造动作 mask 与旧 logp→组 advantage→masked policy loss→更新；需特别防 observation 泄漏到监督。
+ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model=None, start_step=0, wandb=None, use_sglang=False):
+     for step, batch in enumerate(loader, start=start_step + 1):
+         messages_batch = batch['messages']
+@@ -254,37 +270,52 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
+             old_logps = [0.0] * max(len(p) - 1, 0) + old_lp
+             if len(ids) > args.max_total_len:
+                 ids = ids[-args.max_total_len:]
++                # STUDY: 截断轨迹时 mask 与 token 对齐；old_logps 对应 token 预测位置，长度比 IDs 少1。
+                 mask = mask[-args.max_total_len:]
++                # STUDY: 保留与截断 IDs 相对应的预测 logp，避免错一位。
+                 old_logps = old_logps[-(len(ids) - 1):]
+             prompt_len = next((i for i, v in enumerate(mask) if v == 1), len(mask))
+             packed_samples.append((ids, mask, prompt_len, old_logps))
+         seq_lens = torch.tensor([len(ids) for ids, _, _, _ in packed_samples], device=args.device)
+         max_len = seq_lens.max().item()
++        # STUDY: N 条变长 ID 右 pad 到 max_len，得到 [N,T]。
+         input_ids = torch.tensor([ids + [tokenizer.pad_token_id] * (max_len - len(ids)) for ids, _, _, _ in packed_samples], device=args.device)
+         prompt_lens = torch.tensor([prompt_len for _, _, prompt_len, _ in packed_samples], device=args.device)
++        # STUDY: [N,T] float，1 表示 policy 生成动作，0 为 prompt/observation/pad。
+         full_response_masks = torch.tensor([mask + [0] * (max_len - len(mask)) for _, mask, _, _ in packed_samples], device=args.device, dtype=torch.float32)
++        # STUDY: [N,T-1]，保存预测位置 old logp；非动作的占位值必须由 mask 排除。
+         old_per_token_logps = torch.tensor([old_logps + [0.0] * ((max_len - 1) - len(old_logps)) for _, _, _, old_logps in packed_samples], device=args.device, dtype=torch.float32)
+         full_mask = (torch.arange(max_len, device=args.device).unsqueeze(0) < seq_lens.unsqueeze(1)).long()
+ 
+         rewards = calculate_rewards(prompts, completions, gt_batch, tools_batch, args.num_generations, reward_model, device=args.device, turn_outputs_batch=turn_outputs_batch, unfinished_batch=unfinished_batch)
+ 
+         with autocast_ctx:
++            # STUDY: 当前 policy forward，logits [N,T,V]；保留梯度，用于重算实际采样 token 的 logprob。
+             res = model(input_ids, attention_mask=full_mask)
++            # STUDY: MoE auxiliary 标量；dense 为0。与策略 loss 一同优化。
+             aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
++            # STUDY: [N,T,V]→[N,T-1,V]，对应 input_ids[:,1:]。
+             logits = res.logits[:, :-1, :]
++            # STUDY: 沿 V gather 实际 token，输出 [N,T-1]；只在 action mask 位置参与 loss。
+             per_token_logps = F.log_softmax(logits, dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+ 
+         with torch.no_grad():
++            # STUDY: 冻结 reference，提取同一 token/位置的 logp [N,T-1]。
+             ref_per_token_logps = compute_per_token_logps(ref_model, input_ids, input_ids.size(1) - 1, attention_mask=full_mask)
+ 
++        # STUDY: 动作 mask 与目标 token 一同 shift，排除第0位无预测目标。
+         completion_mask = full_response_masks[:, 1:]
++        # STUDY: 找实际动作上的 EOS，不能把 observation 中的 EOS 当成模型动作。
+         is_eos = (input_ids[:, 1:] == tokenizer.eos_token_id) & completion_mask.bool()
+         eos_idx = torch.full((completion_mask.size(0),), completion_mask.size(1) - 1, device=args.device, dtype=torch.long)
+         has_eos = is_eos.any(dim=1)
+         eos_idx[has_eos] = is_eos.int().argmax(dim=1)[has_eos]
+         pos = torch.arange(completion_mask.size(1), device=args.device).unsqueeze(0)
++        # STUDY: EOS 之后目标屏蔽；检查多轮工具轨迹的结束标记语义，避免错误截断后续动作。
+         completion_mask = completion_mask * (pos <= eos_idx.unsqueeze(1)).float()
++        # STUDY: 沿 T-1 统计每轨迹动作 token 数 [N]。
+         token_counts = completion_mask.sum(dim=1)
++        # STUDY: 排除无动作轨迹，避免空平均/除零。
+         valid_rows = token_counts > 0
+ 
+         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
+@@ -306,29 +337,46 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
+                     Logger(f"[DEBUG] gen[{i}][{j}] reward={rewards[idx].item():.4f}")
+                     Logger('='*100)
+ 
++        # STUDY: [B*G]→[B,G]，每 prompt 的 G 个候选须连续且顺序一致。
+         grouped_rewards = rewards.view(-1, args.num_generations)
++        # STUDY: 按 G 轴求均值 [B] 再 repeat_interleave→[B*G]；每候选共享其组均值。
+         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
++        # STUDY: 按组求总体标准差（unbiased=False）再扩展；G=1 或同奖励时标准差为0。
+         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)
++        # STUDY: [B*G]，组内相对奖励除 (std+1e-4)；无有效差异时 advantage 接近0。
+         advantages = (rewards - mean_r) / (std_r + 1e-4)
+ 
++        # STUDY: 逐 token log ratio [N,R] 或 [N,T-1]；reference 固定，policy 有梯度。
+         kl_div = ref_per_token_logps - per_token_logps
++        # STUDY: k3 KL 估计项 exp(delta)−delta−1，理论非负；大 logratio 时 exp 可能溢出，需检查 finite。
+         per_token_kl = torch.exp(kl_div) - kl_div - 1
++        # STUDY: 重要性权重 π_current/π_old，shape 与每 token logp 相同；旧策略固定。
+         ratio = torch.exp(per_token_logps - old_per_token_logps)
+         if args.loss_type == "cispo":
++            # STUDY: CISPO 路径对 importance weight 上限裁剪并 detach，只通过后续 logprob 传播梯度。
+             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
++            # STUDY: CISPO：advantage [N]→[N,1] 广播 token 轴；权重 detach，policy logprob 保留梯度。
+             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+         else:
++            # STUDY: GRPO/PPO 风格把 ratio 限制到 [1−eps,1+eps]。
+             clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
++            # STUDY: 未裁剪 surrogate [N,R]，广播每条 completion 的 advantage。
+             per_token_loss1 = ratio * advantages.unsqueeze(1)
++            # STUDY: 裁剪后的 surrogate，shape 不变。
+             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
++            # STUDY: 取两个 surrogate 较小者，含 KL 惩罚后取负转为最小化；正负 advantage 的裁剪行为不同。
+             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
++        # STUDY: 按 response mask 只聚合生成目标，再按候选平均；空序列需防除零，具体是否过滤空行见本行。
+         policy_loss = (((per_token_loss * completion_mask).sum(dim=1)[valid_rows] / token_counts[valid_rows].clamp(min=1)).mean()
+                        if valid_rows.any() else per_token_loss.sum() * 0.0)
++        # STUDY: 标量 policy objective+aux；除累积步数，每 microstep backward。
+         loss = (policy_loss + aux_loss) / args.accumulation_steps
++        # STUDY: 对当前 policy/critic 图反传；old/ref/reward 不应产生训练梯度。
+         loss.backward()
+ 
+         if step % args.accumulation_steps == 0 or step == iters:
+             if args.grad_clip > 0: torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
++            # STUDY: 累积边界更新参数；rollout engine 若独立持有旧权重需同步。
+             optimizer.step(); scheduler.step(); optimizer.zero_grad()
+ 
+         if step % args.log_interval == 0 or step == iters:
+@@ -350,6 +398,7 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出当前 policy 半精度权重；不是完整恢复所需的所有状态。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer,
+                          epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scheduler=scheduler)
+@@ -427,8 +476,10 @@ if __name__ == "__main__":
+     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+ 
+     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
++    # STUDY: 冻结参考模型并关闭 dropout；reference 与 old policy 不是同一个概念。
+     ref_model = ref_model.eval().requires_grad_(False)
+ 
++    # STUDY: 加载独立奖励模型，只使用可信权重；显存和推理开销需单独计入。
+     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
+     Logger(f'Loaded reward model from {args.reward_model_path}')
+     # Rollout引擎
+@@ -445,6 +496,7 @@ if __name__ == "__main__":
+     train_ds = AgentRLDataset(args.data_path, tokenizer, max_length=lm_config.max_seq_len)
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
+     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
++    # STUDY: messages/tools/gt 保持列表结构，不强行把变长结构化对象 stack 为 tensor。
+     def collate_fn(batch): return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
+     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler, collate_fn=collate_fn)
+     iters = len(loader_for_count)
+diff --git a/trainer/train_distillation.py b/trainer/train_distillation.py
+index b013fdddaba80b584f60400b4f2070752bd74c59..ebd7ac4466038ab16e2d475589385a867670dd1a 100644
+--- a/trainer/train_distillation.py
++++ b/trainer/train_distillation.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 蒸馏：冻结 teacher，student forward，shift+mask 对齐同一 tokenizer 词表，硬标签 CE 与温度 KL 混合。B/T/V=批/序列/词表，teacher/student hidden 可不同，token ID 语义必须相同。
+ import os
+ import sys
+ 
+@@ -22,52 +25,68 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: 输入 student/teacher logits 最后一轴为同一词表；temperature>0；返回 KL（reduction 参数控制归约），温度平方用于梯度尺度补偿。
+ def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction='batchmean'):
+     if student_logits.size(0) == 0 and reduction == 'batchmean':
+         return student_logits.sum() * 0.0
+     with torch.no_grad():
++        # STUDY: 沿 V 得软目标概率，detach 阻断 teacher 梯度；温度越高分布通常越平滑。
+         teacher_probs = F.softmax(teacher_logits / temperature, dim=-1).detach()
+ 
++    # STUDY: 沿 V 得 log 概率，保留 student 梯度；KL 方向为 teacher||student。
+     student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
+ 
++    # STUDY: KL(q_teacher || p_student)：输入 student logp 与 teacher prob [N,V]；batchmean 除 N，不除词表 V。
+     kl = F.kl_div(
+         student_log_probs,
+         teacher_probs,
+         reduction=reduction
+     )
++    # STUDY: 乘温度平方补偿软分布梯度尺度变化；返回标量（或由 reduction 决定的 tensor）。
+     return (temperature ** 2) * kl
+ 
+ 
++# STUDY: SFT batch [B,T]；冻结 teacher；对有效 token 做 CE/KL 加权，更新 student 并保存。
+ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_step=0, wandb=None, alpha=0.0, temperature=1.0):
+     start_time = time.time()
+     
+     if teacher_model is not None:
+         teacher_model.eval()
++        # STUDY: teacher 固定，训练不更新其参数；teacher forward 仍占显存。
+         teacher_model.requires_grad_(False)
+ 
+     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
++        # STUDY: DataLoader CPU int64 [B,T]→训练 device；传输可能同步，pin_memory/non_blocking 需成对分析。
+         input_ids = input_ids.to(args.device)
++        # STUDY: 同形 [B,T] 目标 ID 或 -100；标签不需要梯度，模型内部 next-token shift。
+         labels = labels.to(args.device)
+         loss_mask = (labels[..., 1:] != -100).float()
++        # STUDY: 按全局 microstep 计算学习率；与 optimizer 实际更新步数不同，累积变化会影响调度。
+         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
++        # STUDY: 修改每个参数组当前 lr，AdamW 更新时读取；不是重新初始化 optimizer。
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = lr
+ 
+         # 前向传播（学生模型）
++        # STUDY: 混合精度上下文只影响符合 autocast 规则的算子；CPU 通常 nullcontext，不能把所有参数视为半精度。
+         with autocast_ctx:
+             res = model(input_ids)
++            # STUDY: [B,T,V]→[B,T-1,V]，与下一 token labels 对齐。
+             student_logits = res.logits[..., :-1, :].contiguous()
+ 
+         # 教师模型前向传播（只在eval & no_grad）
+         if teacher_model is not None:
+             with torch.no_grad():
++                # STUDY: 同样 shift，教师与学生的 token 位置必须一致。
+                 teacher_logits = teacher_model(input_ids).logits[..., :-1, :].contiguous()
+                 vocab_size_student = student_logits.size(-1)
++                # STUDY: 仅截断词表最后轴，要求两者相同 ID 映射；不同 tokenizer 不能靠截断对齐。
+                 teacher_logits = teacher_logits[..., :vocab_size_student]
+ 
+         # ========== 计算损失 ==========
+         # 1) Ground-Truth CE Loss
+         shift_labels = labels[..., 1:].contiguous()
++        # STUDY: [B,T-1]→[B(T-1)]，与展平 logits/labels 顺序一致。
+         loss_mask_flat = loss_mask.view(-1)
+         ce_loss = F.cross_entropy(
+             student_logits.view(-1, student_logits.size(-1)),
+@@ -75,12 +94,14 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
+             ignore_index=-100,
+             reduction='none'
+         )
++        # STUDY: 按有效 token 求平均 CE，epsilon 避免空 mask 除零；空监督仍应在数据侧检查。
+         ce_loss_raw = torch.sum(ce_loss * loss_mask_flat) / (loss_mask_flat.sum() + 1e-8)
+         if lm_config_student.use_moe: ce_loss = ce_loss_raw + res.aux_loss
+         else: ce_loss = ce_loss_raw
+ 
+         # 2) Distillation Loss
+         if teacher_model is not None:
++            # STUDY: 只在相应有效位置对比教师与学生分布；确认 V 轴、有效 token 归约与温度。
+             distill_loss = distillation_loss(
+                 student_logits.view(-1, student_logits.size(-1))[loss_mask_flat == 1],
+                 teacher_logits.view(-1, teacher_logits.size(-1))[loss_mask_flat == 1],
+@@ -90,19 +111,28 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
+             distill_loss = torch.tensor(0.0, device=args.device)
+ 
+         # 3) 总损失 = alpha * CE + (1-alpha) * Distill
++        # STUDY: alpha 权衡硬标签 CE/软标签 KL，除累积步数；teacher 不参与更新。
+         loss = (alpha * ce_loss + (1 - alpha) * distill_loss) / args.accumulation_steps
+ 
++        # STUDY: FP16 GradScaler 先放大 loss，反传累积到参数.grad；BF16/CPU 通常关闭 scaler。
+         scaler.scale(loss).backward()
+ 
++        # STUDY: 累积边界/末步才更新；保存恢复也应关注是否位于完整更新边界。
+         if step % args.accumulation_steps == 0 or step == iters:
++            # STUDY: 先恢复真实梯度尺度，后续 clip 阈值才有物理意义。
+             scaler.unscale_(optimizer)
++            # STUDY: 对参数梯度整体 L2 norm 裁剪，限制更新幅度，不是裁剪每个 logits。
+             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
++            # STUDY: 若梯度有限，执行 optimizer 更新；FP16 溢出时可能跳过该步。
+             scaler.step(optimizer)
++            # STUDY: 更新动态 loss scale，依据溢出检测调整。
+             scaler.update()
++            # STUDY: 清理上一累积窗口的梯度；set_to_none=True 可减少写入，不等同把所有参数置0。
+             optimizer.zero_grad(set_to_none=True)
+ 
+         if step % args.log_interval == 0 or step == iters:
+             spend_time = time.time() - start_time
++            # STUDY: 从标量取 Python 数，可能 GPU 同步；乘累积因子只用于还原显示尺度。
+             current_loss = loss.item() * args.accumulation_steps
+             current_ce_loss = ce_loss_raw.item()
+             current_aux_loss = res.aux_loss.item() if lm_config_student.use_moe else 0.0
+@@ -121,15 +151,21 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
+                     "epoch_time": eta_min
+                 })
+ 
++        # STUDY: 主进程写 checkpoint，避免 DDP rank 同时写文件；不自动保证处在累积更新边界。
+         if (step % args.save_interval == 0 or step == iters) and is_main_process():
++            # STUDY: 暂时关闭 dropout 等训练行为；保存 state_dict 不需要反向计算。
+             model.eval()
+             moe_suffix = '_moe' if lm_config_student.use_moe else ''
+             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config_student.hidden_size}{moe_suffix}.pth'
++            # STUDY: 解除 DDP 外层包装，使权重键与单卡模型兼容。
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出推理/阶段权重（CPU FP16），不包含完整 optimizer/RNG，不能当 bitwise resume。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
++            # STUDY: 保存/恢复训练状态；路径、hidden_size、MoE 配置须匹配，见 trainer_utils。
+             lm_checkpoint(lm_config_student, weight=args.save_weight, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
++            # STUDY: 恢复训练模式，否则下一轮 dropout 等行为会不同。
+             model.train()
+             del state_dict
+ 
+@@ -171,6 +207,7 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+ 
+     # ========== 1. 初始化环境和随机种子 ==========
++    # STUDY: 若由 torchrun 启动则初始化 NCCL；每 rank 绑定本地 GPU，否则单进程。
+     local_rank = init_distributed_mode()
+     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
+     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+@@ -179,12 +216,15 @@ if __name__ == "__main__":
+     os.makedirs(args.save_dir, exist_ok=True)
+     lm_config_student = MiniMindConfig(hidden_size=args.student_hidden_size, num_hidden_layers=args.student_num_layers, use_moe=bool(args.student_use_moe))
+     lm_config_teacher = MiniMindConfig(hidden_size=args.teacher_hidden_size, num_hidden_layers=args.teacher_num_layers, use_moe=bool(args.teacher_use_moe))
++    # STUDY: 可选读取 resume 文件；模型/optimizer/epoch/step 等状态，与 from_weight 初始加载不是同一概念。
+     ckp_data = lm_checkpoint(lm_config_student, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
+     
+     # ========== 3. 设置混合精度 ==========
+     device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
++    # STUDY: 根据 GPU 原生 BF16 能力回退 FP16；设备与 torch 版本仍需验证。
+     args.dtype = resolve_dtype(args.dtype, args.device)
+     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
++    # STUDY: CUDA 使用 autocast，CPU 不启用该 CUDA AMP 路径。
+     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+     
+     # ========== 4. 配wandb ==========
+@@ -197,39 +237,52 @@ if __name__ == "__main__":
+         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
+     
+     # ========== 5. 定义学生和教师模型 ==========
++    # STUDY: 创建模型与 tokenizer，from_weight=none 不加载权重；其他值解析 out 中指定文件。
+     model, tokenizer = init_model(lm_config_student, args.from_student_weight, device=args.device)
+     Logger(f'学生模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M')
+     teacher_model, _ = init_model(lm_config_teacher, args.from_teacher_weight, device=args.device)
+     teacher_model.eval()
++    # STUDY: teacher 固定，训练不更新其参数；teacher forward 仍占显存。
+     teacher_model.requires_grad_(False)
+     Logger(f'教师模型总参数量：{sum(p.numel() for p in teacher_model.parameters()) / 1e6:.3f} M')
++    # STUDY: Dataset 是样本级生产者，DataLoader 组 batch；检查数据 schema、截断及监督 token。
+     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
++    # STUDY: DDP 划分样本，各 rank batch 独立；每轮 set_epoch 控制 shuffle。
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
++    # STUDY: 只对 FP16 开启动态缩放；不是每次都执行真实 optimizer step。
+     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
++    # STUDY: 优化器保存一阶/二阶矩，与权重一起决定续训状态；只传可训练参数时才节省相应状态。
+     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+     
+     # ========== 6. 从ckp恢复状态 ==========
+     start_epoch, start_step = 0, 0
+     if ckp_data:
++        # STUDY: 恢复训练权重；同一架构才可一致加载。
+         model.load_state_dict(ckp_data['model'])
++        # STUDY: 恢复动量与参数组 step，不等价只恢复权重。
+         optimizer.load_state_dict(ckp_data['optimizer'])
+         if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
+         start_epoch = ckp_data['epoch']
+         start_step = ckp_data.get('step', 0)
+     
+     # ========== 7. 编译和分布式包装 ==========
++    # STUDY: 可选 torch.compile，首次编译有开销且可能影响可调试性；先关闭验证正确性。
+     if args.use_compile == 1:
+         model = torch.compile(model)
+         Logger('torch.compile enabled')
+     if dist.is_initialized():
++        # STUDY: 每 rank 持有模型副本，梯度 all-reduce；不是张量/流水线切分。
+         model = DistributedDataParallel(model, device_ids=[local_rank])
+     
+     # ========== 8. 开始训练 ==========
++    # STUDY: 从恢复 epoch 开始，注意 start_step 对当前轮采样的影响。
+     for epoch in range(start_epoch, args.epochs):
+         train_sampler and train_sampler.set_epoch(epoch)
+         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
+         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
++        # STUDY: 按 sampler 的索引组 batch 并跳过恢复前已消费批次；不能保证恢复全部随机状态。
+         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
++        # STUDY: 组定长张量为 [B,T]；worker 数与数据加载、内存和随机性相关。
+         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+         if skip > 0: 
+             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+@@ -240,4 +293,5 @@ if __name__ == "__main__":
+     # ========== 9. 清理分布进程 ==========
+     if dist.is_initialized():
+         dist.barrier()
++        # STUDY: 释放通信进程组，所有 rank 应正常结束；故障恢复需要额外工程。
+         dist.destroy_process_group()
+\ No newline at end of file
+diff --git a/trainer/train_dpo.py b/trainer/train_dpo.py
+index 08633e9589f26ba495ca358783e3d7eab133caa6..d31bd9f9bb30753628aa23b873065150d56d803d 100644
+--- a/trainer/train_dpo.py
++++ b/trainer/train_dpo.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 离线偏好对齐：DPODataset 已移位；chosen/rejected 合并 batch→固定 reference 与可训练 policy 的逐 token logprob→序列 logratio→DPO loss→optimizer。B=偏好对数，T=移位后长度，V=词表。无需在线 rollout。
+ import os
+ import sys
+ 
+@@ -22,34 +25,49 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: logits [2B,T,V] 与合法 label [2B,T]，返回选中目标 token 的 logprob [2B,T]；不要传 -100 给 gather。
+ def logits_to_log_probs(logits, labels):
+     # logits shape: (batch_size, seq_len, vocab_size)
+     # labels shape: (batch_size, seq_len)
+     # log_probs shape: (batch_size, seq_len)
++    # STUDY: 沿 V 计算稳定 log-prob，保持 [2B,T,V]；不是对 T 归一化。
+     log_probs = F.log_softmax(logits, dim=2)
++    # STUDY: labels.unsqueeze(2) [2B,T,1]，沿词表轴 gather 后 squeeze→[2B,T]；梯度流向 logits。
+     log_probs_per_token = torch.gather(log_probs, dim=2, index=labels.unsqueeze(2)).squeeze(-1)
+     return log_probs_per_token
+ 
+ 
++# STUDY: ref/policy logprob、mask 同形 [2B,T]；前 B 行 chosen，后 B 行 rejected；beta 正值，返回偏好对均值标量。
+ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
+     # ref_log_probs 和 policy_log_probs 都是 shape: (batch_size, seq_len)
++    # STUDY: 逐 token 乘0/1 mask，沿 T 求和得到 [2B]；序列 logprob 是求和不是 token 平均。
+     ref_log_probs = (ref_log_probs * mask).sum(dim=1)
++    # STUDY: policy 同样 mask/求和；不同长度会影响序列 logprob，注意对比语义。
+     policy_log_probs = (policy_log_probs * mask).sum(dim=1)
+ 
+     # 将 chosen 和 rejected 数据分开
++    # STUDY: 合并 batch 必须偶数且 chosen/rejected 一一对应。
+     batch_size = ref_log_probs.shape[0]
++    # STUDY: 前半 [B] chosen reference；与后半 rejected 同索引配对。
+     chosen_ref_log_probs = ref_log_probs[:batch_size // 2]
++    # STUDY: 后半 [B] rejected reference。
+     reject_ref_log_probs = ref_log_probs[batch_size // 2:]
++    # STUDY: 前半 policy chosen [B]。
+     chosen_policy_log_probs = policy_log_probs[:batch_size // 2]
++    # STUDY: 后半 policy rejected [B]。
+     reject_policy_log_probs = policy_log_probs[batch_size // 2:]
+ 
++    # STUDY: logπ(chosen)−logπ(rejected) [B]，policy 偏好差。
+     pi_logratios = chosen_policy_log_probs - reject_policy_log_probs
++    # STUDY: 参考模型偏好差 [B]，用来限制相对基线变化。
+     ref_logratios = chosen_ref_log_probs - reject_ref_log_probs
+     logits = pi_logratios - ref_logratios
++    # STUDY: -log σ(beta*(policy_diff−ref_diff))；稳定 logsigmoid；相同 policy/ref 初值为 ln2。
+     loss = -F.logsigmoid(beta * logits)
+     return loss.mean()
+ 
+ 
++# STUDY: 读取已 shift 的 chosen/rejected x/y/mask，policy 与 reference 分别 forward；reference 不反传，policy 更新。
+ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1):
+     start_time = time.time()
+ 
+@@ -60,39 +78,58 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
+         y_rejected = batch['y_rejected'].to(args.device)
+         mask_chosen = batch['mask_chosen'].to(args.device)
+         mask_rejected = batch['mask_rejected'].to(args.device)
++        # STUDY: chosen/rejected 沿 batch 轴合并 [B,T]+[B,T]→[2B,T]。
+         x = torch.cat([x_chosen, x_rejected], dim=0)
++        # STUDY: 目标 ID 同批顺序，不能再次 shift。
+         y = torch.cat([y_chosen, y_rejected], dim=0)
++        # STUDY: [B,T]×2→[2B,T]，保持 chosen/rejected 顺序；1 代表 assistant 监督 token。
+         mask = torch.cat([mask_chosen, mask_rejected], dim=0)
+ 
++        # STUDY: 按全局 microstep 计算学习率；与 optimizer 实际更新步数不同，累积变化会影响调度。
+         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
++        # STUDY: 修改每个参数组当前 lr，AdamW 更新时读取；不是重新初始化 optimizer。
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = lr
+ 
++        # STUDY: 混合精度上下文只影响符合 autocast 规则的算子；CPU 通常 nullcontext，不能把所有参数视为半精度。
+         with autocast_ctx:
+             with torch.no_grad():
+                 ref_outputs = ref_model(x)
+                 ref_logits = ref_outputs.logits
++            # STUDY: 冻结 reference 的目标 token logprob，不需要梯度。
+             ref_log_probs = logits_to_log_probs(ref_logits, y)
+             
+             outputs = model(x)
+             logits = outputs.logits
++            # STUDY: 当前 policy 的 logprob 保留计算图。
+             policy_log_probs = logits_to_log_probs(logits, y)
+             
++            # STUDY: 根据相对参考模型的偏好 margin 计算标量。
+             dpo_loss_val = dpo_loss(ref_log_probs, policy_log_probs, mask, beta=beta)
++            # STUDY: MoE aux_loss 可与 DPO objective 相加。
+             loss = dpo_loss_val + outputs.aux_loss
++            # STUDY: 除以累积步数 A；每 microbatch backward，完整窗口近似平均梯度；末尾不足窗口或有效 token 数不等时并非精确全局 token 平均。
+             loss = loss / args.accumulation_steps
+ 
++        # STUDY: FP16 GradScaler 先放大 loss，反传累积到参数.grad；BF16/CPU 通常关闭 scaler。
+         scaler.scale(loss).backward()
+ 
++        # STUDY: 累积边界/末步才更新；保存恢复也应关注是否位于完整更新边界。
+         if step % args.accumulation_steps == 0 or step == iters:
++            # STUDY: 先恢复真实梯度尺度，后续 clip 阈值才有物理意义。
+             scaler.unscale_(optimizer)
++            # STUDY: 对参数梯度整体 L2 norm 裁剪，限制更新幅度，不是裁剪每个 logits。
+             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
++            # STUDY: 若梯度有限，执行 optimizer 更新；FP16 溢出时可能跳过该步。
+             scaler.step(optimizer)
++            # STUDY: 更新动态 loss scale，依据溢出检测调整。
+             scaler.update()
++            # STUDY: 清理上一累积窗口的梯度；set_to_none=True 可减少写入，不等同把所有参数置0。
+             optimizer.zero_grad(set_to_none=True)
+ 
+         if step % args.log_interval == 0 or step == iters:
+             spend_time = time.time() - start_time
++            # STUDY: 从标量取 Python 数，可能 GPU 同步；乘累积因子只用于还原显示尺度。
+             current_loss = loss.item() * args.accumulation_steps
+             current_dpo_loss = dpo_loss_val.item()
+             current_aux_loss = outputs.aux_loss.item()
+@@ -103,15 +140,21 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
+             
+             if wandb: wandb.log({"loss": current_loss, "dpo_loss": current_dpo_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
+ 
++        # STUDY: 主进程写 checkpoint，避免 DDP rank 同时写文件；不自动保证处在累积更新边界。
+         if (step % args.save_interval == 0 or step == iters) and is_main_process():
++            # STUDY: 暂时关闭 dropout 等训练行为；保存 state_dict 不需要反向计算。
+             model.eval()
+             moe_suffix = '_moe' if lm_config.use_moe else ''
+             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
++            # STUDY: 解除 DDP 外层包装，使权重键与单卡模型兼容。
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出推理/阶段权重（CPU FP16），不包含完整 optimizer/RNG，不能当 bitwise resume。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
++            # STUDY: 保存/恢复训练状态；路径、hidden_size、MoE 配置须匹配，见 trainer_utils。
+             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
++            # STUDY: 恢复训练模式，否则下一轮 dropout 等行为会不同。
+             model.train()
+             del state_dict
+ 
+@@ -148,19 +191,24 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+ 
+     # ========== 1. 初始化环境和随机种子 ==========
++    # STUDY: 若由 torchrun 启动则初始化 NCCL；每 rank 绑定本地 GPU，否则单进程。
+     local_rank = init_distributed_mode()
+     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
+     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+     
+     # ========== 2. 配置目录、模型参数、检查ckp ==========
+     os.makedirs(args.save_dir, exist_ok=True)
++    # STUDY: 将 CLI hidden_size/layers/use_moe 转结构配置；其他 head/词表默认值来自 MiniMindConfig。
+     lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
++    # STUDY: 可选读取 resume 文件；模型/optimizer/epoch/step 等状态，与 from_weight 初始加载不是同一概念。
+     ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
+     
+     # ========== 3. 设置混合精度 ==========
+     device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
++    # STUDY: 根据 GPU 原生 BF16 能力回退 FP16；设备与 torch 版本仍需验证。
+     args.dtype = resolve_dtype(args.dtype, args.device)
+     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
++    # STUDY: CUDA 使用 autocast，CPU 不启用该 CUDA AMP 路径。
+     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+     
+     # ========== 4. 配wandb ==========
+@@ -173,41 +221,54 @@ if __name__ == "__main__":
+         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
+     
+     # ========== 5. 定义模型和参考模型 ==========
++    # STUDY: 创建模型与 tokenizer，from_weight=none 不加载权重；其他值解析 out 中指定文件。
+     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+     Logger(f'策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M')
+     # 初始化参考模型（ref_model冻结）
+     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
+     ref_model.eval()
++    # STUDY: 冻结 reference；它提供比较基线，不参与 optimizer 更新。
+     ref_model.requires_grad_(False)
+     Logger(f'参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M')
+     
++    # STUDY: Dataset 是样本级生产者，DataLoader 组 batch；检查数据 schema、截断及监督 token。
+     train_ds = DPODataset(args.data_path, tokenizer, max_length=args.max_seq_len)
++    # STUDY: DDP 划分样本，各 rank batch 独立；每轮 set_epoch 控制 shuffle。
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
++    # STUDY: 只对 FP16 开启动态缩放；不是每次都执行真实 optimizer step。
+     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
++    # STUDY: 优化器保存一阶/二阶矩，与权重一起决定续训状态；只传可训练参数时才节省相应状态。
+     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+     
+     # ========== 6. 从ckp恢复状态 ==========
+     start_epoch, start_step = 0, 0
+     if ckp_data:
++        # STUDY: 恢复训练权重；同一架构才可一致加载。
+         model.load_state_dict(ckp_data['model'])
++        # STUDY: 恢复动量与参数组 step，不等价只恢复权重。
+         optimizer.load_state_dict(ckp_data['optimizer'])
+         if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
+         start_epoch = ckp_data['epoch']
+         start_step = ckp_data.get('step', 0)
+     
+     # ========== 7. 编译和分布式包装 ==========
++    # STUDY: 可选 torch.compile，首次编译有开销且可能影响可调试性；先关闭验证正确性。
+     if args.use_compile == 1:
+         model = torch.compile(model)
+         Logger('torch.compile enabled')
+     if dist.is_initialized():
++        # STUDY: 每 rank 持有模型副本，梯度 all-reduce；不是张量/流水线切分。
+         model = DistributedDataParallel(model, device_ids=[local_rank])
+     
+     # ========== 8. 开始训练 ==========
++    # STUDY: 从恢复 epoch 开始，注意 start_step 对当前轮采样的影响。
+     for epoch in range(start_epoch, args.epochs):
+         train_sampler and train_sampler.set_epoch(epoch)
+         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
+         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
++        # STUDY: 按 sampler 的索引组 batch 并跳过恢复前已消费批次；不能保证恢复全部随机状态。
+         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
++        # STUDY: 组定长张量为 [B,T]；worker 数与数据加载、内存和随机性相关。
+         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+         if skip > 0: 
+             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+@@ -218,4 +279,5 @@ if __name__ == "__main__":
+     # ========== 9. 清理分布进程 ==========
+     if dist.is_initialized():
+         dist.barrier()
++        # STUDY: 释放通信进程组，所有 rank 应正常结束；故障恢复需要额外工程。
+         dist.destroy_process_group()
+\ No newline at end of file
+diff --git a/trainer/train_full_sft.py b/trainer/train_full_sft.py
+index d451f7f017ff6ec3644a4662c938edf703caecbe..0c9a265d57b835e602b23976d8974bfcdc22f658 100644
+--- a/trainer/train_full_sft.py
++++ b/trainer/train_full_sft.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 全参数 SFT：从 pretrain 权重出发，SFTDataset 只给 assistant 区有效 labels。数据流同预训练；loss 的监督区域不同，更新所有可训练参数。
+ import os
+ import sys
+ 
+@@ -21,33 +24,50 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: 输入 batch 的 input_ids/labels [B,T]；模型内部 shift；副作用更新全部可训练参数并保存 full_sft。
+ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+     start_time = time.time()
+     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
++        # STUDY: DataLoader CPU int64 [B,T]→训练 device；传输可能同步，pin_memory/non_blocking 需成对分析。
+         input_ids = input_ids.to(args.device)
++        # STUDY: 同形 [B,T] 目标 ID 或 -100；标签不需要梯度，模型内部 next-token shift。
+         labels = labels.to(args.device)
++        # STUDY: 按全局 microstep 计算学习率；与 optimizer 实际更新步数不同，累积变化会影响调度。
+         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
++        # STUDY: 修改每个参数组当前 lr，AdamW 更新时读取；不是重新初始化 optimizer。
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = lr
+ 
++        # STUDY: 混合精度上下文只影响符合 autocast 规则的算子；CPU 通常 nullcontext，不能把所有参数视为半精度。
+         with autocast_ctx:
++            # STUDY: 模型 forward：[B,T]→logits [B,T,V]，内部 shift 后 CE；aux_loss 为 MoE 标量。
+             res = model(input_ids, labels=labels)
++            # STUDY: CE 与专家负载辅助项相加为标量，dense aux 为0。
+             loss = res.loss + res.aux_loss
++            # STUDY: 除以累积步数 A；每 microbatch backward，完整窗口近似平均梯度；末尾不足窗口或有效 token 数不等时并非精确全局 token 平均。
+             loss = loss / args.accumulation_steps
+ 
++        # STUDY: FP16 GradScaler 先放大 loss，反传累积到参数.grad；BF16/CPU 通常关闭 scaler。
+         scaler.scale(loss).backward()
+ 
++        # STUDY: 累积边界/末步才更新；保存恢复也应关注是否位于完整更新边界。
+         if step % args.accumulation_steps == 0 or step == iters:
++            # STUDY: 先恢复真实梯度尺度，后续 clip 阈值才有物理意义。
+             scaler.unscale_(optimizer)
++            # STUDY: 对参数梯度整体 L2 norm 裁剪，限制更新幅度，不是裁剪每个 logits。
+             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+ 
++            # STUDY: 若梯度有限，执行 optimizer 更新；FP16 溢出时可能跳过该步。
+             scaler.step(optimizer)
++            # STUDY: 更新动态 loss scale，依据溢出检测调整。
+             scaler.update()
+ 
++            # STUDY: 清理上一累积窗口的梯度；set_to_none=True 可减少写入，不等同把所有参数置0。
+             optimizer.zero_grad(set_to_none=True)
+ 
+         if step % args.log_interval == 0 or step == iters:
+             spend_time = time.time() - start_time
++            # STUDY: 从标量取 Python 数，可能 GPU 同步；乘累积因子只用于还原显示尺度。
+             current_loss = loss.item() * args.accumulation_steps
+             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
+             current_logits_loss = current_loss - current_aux_loss
+@@ -56,16 +76,22 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
+             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
+ 
++        # STUDY: 主进程写 checkpoint，避免 DDP rank 同时写文件；不自动保证处在累积更新边界。
+         if (step % args.save_interval == 0 or step == iters) and is_main_process():
++            # STUDY: 暂时关闭 dropout 等训练行为；保存 state_dict 不需要反向计算。
+             model.eval()
+             moe_suffix = '_moe' if lm_config.use_moe else ''
+             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
++            # STUDY: 解除 DDP 外层包装，使权重键与单卡模型兼容。
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出推理/阶段权重（CPU FP16），不包含完整 optimizer/RNG，不能当 bitwise resume。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
++            # STUDY: 保存/恢复训练状态；路径、hidden_size、MoE 配置须匹配，见 trainer_utils。
+             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
+                          epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scaler=scaler)
++            # STUDY: 恢复训练模式，否则下一轮 dropout 等行为会不同。
+             model.train()
+             del state_dict
+ 
+@@ -101,19 +127,25 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+ 
+     # ========== 1. 初始化环境和随机种子 ==========
++    # STUDY: 若由 torchrun 启动则初始化 NCCL；每 rank 绑定本地 GPU，否则单进程。
+     local_rank = init_distributed_mode()
+     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
++    # STUDY: 设置 Python/NumPy/Torch 种子；跨设备、版本和多 worker 不保证完全确定。
+     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))
+     
+     # ========== 2. 配置目录、模型参数、检查ckp ==========
+     os.makedirs(args.save_dir, exist_ok=True)
++    # STUDY: 将 CLI hidden_size/layers/use_moe 转结构配置；其他 head/词表默认值来自 MiniMindConfig。
+     lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
++    # STUDY: 可选读取 resume 文件；模型/optimizer/epoch/step 等状态，与 from_weight 初始加载不是同一概念。
+     ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
+     
+     # ========== 3. 设置混合精度 ==========
+     device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
++    # STUDY: 根据 GPU 原生 BF16 能力回退 FP16；设备与 torch 版本仍需验证。
+     args.dtype = resolve_dtype(args.dtype, args.device)
+     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
++    # STUDY: CUDA 使用 autocast，CPU 不启用该 CUDA AMP 路径。
+     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+     
+     # ========== 4. 配wandb ==========
+@@ -126,34 +158,47 @@ if __name__ == "__main__":
+         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
+     
+     # ========== 5. 定义模型、数据、优化器 ==========
++    # STUDY: 创建模型与 tokenizer，from_weight=none 不加载权重；其他值解析 out 中指定文件。
+     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
++    # STUDY: SFT labels 中 user/system/pad 通常 -100，assistant 内容才计 loss；上下文仍参与 forward。
+     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
++    # STUDY: DDP 划分样本，各 rank batch 独立；每轮 set_epoch 控制 shuffle。
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
++    # STUDY: 只对 FP16 开启动态缩放；不是每次都执行真实 optimizer step。
+     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
++    # STUDY: 优化器保存一阶/二阶矩，与权重一起决定续训状态；只传可训练参数时才节省相应状态。
+     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+     
+     # ========== 6. 从ckp恢复状态 ==========
+     start_epoch, start_step = 0, 0
+     if ckp_data:
++        # STUDY: 恢复训练权重；同一架构才可一致加载。
+         model.load_state_dict(ckp_data['model'])
++        # STUDY: 恢复动量与参数组 step，不等价只恢复权重。
+         optimizer.load_state_dict(ckp_data['optimizer'])
+         if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
+         start_epoch = ckp_data['epoch']
+         start_step = ckp_data.get('step', 0)
+     
+     # ========== 7. 编译和分布式包装 ==========
++    # STUDY: 可选 torch.compile，首次编译有开销且可能影响可调试性；先关闭验证正确性。
+     if args.use_compile == 1:
+         model = torch.compile(model)
+         Logger('torch.compile enabled')
+     if dist.is_initialized():
++        # STUDY: 每 rank 持有模型副本，梯度 all-reduce；不是张量/流水线切分。
+         model = DistributedDataParallel(model, device_ids=[local_rank])
+     
+     # ========== 8. 开始训练 ==========
++    # STUDY: 从恢复 epoch 开始，注意 start_step 对当前轮采样的影响。
+     for epoch in range(start_epoch, args.epochs):
+         train_sampler and train_sampler.set_epoch(epoch)
++        # STUDY: 设置 Python/NumPy/Torch 种子；跨设备、版本和多 worker 不保证完全确定。
+         setup_seed(args.seed + epoch); indices = torch.randperm(len(train_ds)).tolist()
+         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
++        # STUDY: 按 sampler 的索引组 batch 并跳过恢复前已消费批次；不能保证恢复全部随机状态。
+         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
++        # STUDY: 组定长张量为 [B,T]；worker 数与数据加载、内存和随机性相关。
+         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+         if skip > 0: 
+             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+@@ -164,4 +209,5 @@ if __name__ == "__main__":
+     # ========== 9. 清理分布进程 ==========
+     if dist.is_initialized():
+         dist.barrier()
++        # STUDY: 释放通信进程组，所有 rank 应正常结束；故障恢复需要额外工程。
+         dist.destroy_process_group()
+\ No newline at end of file
+diff --git a/trainer/train_grpo.py b/trainer/train_grpo.py
+index 7395caec963cea1b545403988655f0e334d87d77..6cb76d51d1da6181b2ce37810a4749335ff38ea3 100755
+--- a/trainer/train_grpo.py
++++ b/trainer/train_grpo.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: GRPO/CISPO：prompt→每组 G 次 rollout→reward→group advantage→policy/ref/old logp→masked objective→更新/同步。B=prompt 数，G=每 prompt 样本数，P=prompt 长度，R=completion 最大长度，N=B*G。默认 loss_type=cispo；不是 critic-based PPO。
+ import os
+ import sys
+ 
+@@ -28,6 +31,7 @@ from trainer.rollout_engine import create_rollout_engine
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: prompts/response 按 B×G 顺序对齐；规则和可选 reward model 生成 N 个标量，不能用 reward 当概率。
+ def calculate_rewards(prompts, responses, reward_model):
+     rewards = torch.zeros(len(responses), device=args.device)
+ 
+@@ -37,6 +41,7 @@ def calculate_rewards(prompts, responses, reward_model):
+ 
+         for i in range(batch_size):
+             for j in range(args.num_generations):
++                # STUDY: 扁平索引 i*G+j，确保组内 reward 与对应 completion 对齐。
+                 response_idx = i * args.num_generations + j
+                 response = responses[response_idx]
+                 prompt = prompts[i]
+@@ -56,15 +61,18 @@ def calculate_rewards(prompts, responses, reward_model):
+                 score = reward_model.get_score(messages, answer)
+                 reward_model_scores.append(score)
+ 
++        # STUDY: 将 Python reward 数值移至训练设备，[N]；无梯度。
+         reward_model_scores = torch.tensor(reward_model_scores, device=args.device)
+         rewards += reward_model_scores
+ 
+     return rewards
+ 
+ 
++# STUDY: 读取 prompt batch，使用 rollout_engine/固定 ref/reward model，重算当前策略 logp，选择 GRPO 或 CISPO，更新模型并记录指标。
+ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
+     for step, batch in enumerate(loader, start=start_step + 1):
+         prompts = batch['prompt']  # list[str], length B
++        # STUDY: left padding 使变长 prompt 对齐 [B,P]；attention_mask 标明非 padding。
+         prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
+                                   padding_side="left", add_special_tokens=False).to(args.device)
+         if args.max_seq_len:
+@@ -81,20 +89,27 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
+         outputs = rollout_result.output_ids
+         completion_ids = rollout_result.completion_ids
+         completions = rollout_result.completions
++        # STUDY: 旧 policy rollout logprob [B*G,R] 或 Agent [B*G,T-1]；detach 固定行为策略基线，不让梯度回采样过程。
+         old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()
+         prompt_lens = rollout_result.prompt_lens.to(args.device)
++        # STUDY: [B*G,P+R]，1=可见；padding mask 与 loss completion mask 含义不同。
+         full_mask = (outputs != tokenizer.pad_token_id).long()
+         logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
+         full_mask.scatter_(1, logp_pos + 1, rollout_result.completion_mask.to(args.device, dtype=full_mask.dtype))
+ 
++        # STUDY: 每候选标量 [N]；分组前必须确认 rollout 排列。
+         rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
+ 
+         with autocast_ctx:
++            # STUDY: 当前 policy forward，logits [N,T,V]；保留梯度，用于重算实际采样 token 的 logprob。
+             res = model(outputs, attention_mask=full_mask)
++            # STUDY: MoE auxiliary 标量；dense 为0。与策略 loss 一同优化。
+             aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
++            # STUDY: logits [N,T,V] 去最后位置，沿 V log-softmax，再用 outputs[:,1:] [N,T-1,1] gather→[N,T-1]，logp_pos 取 response 对齐位置→[N,R]。
+             per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+ 
+         with torch.no_grad():
++            # STUDY: 同样索引规则，用固定 reference 生成 [N,R]，比较的必须是同一批 token。
+             ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+ 
+         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
+@@ -112,37 +127,58 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
+                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
+                 Logger('='*100)
+ 
++        # STUDY: [B*G]→[B,G]，每 prompt 的 G 个候选须连续且顺序一致。
+         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
++        # STUDY: 按 G 轴求均值 [B] 再 repeat_interleave→[B*G]；每候选共享其组均值。
+         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
++        # STUDY: 按组求总体标准差（unbiased=False）再扩展；G=1 或同奖励时标准差为0。
+         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
++        # STUDY: [B*G]，组内相对奖励除 (std+1e-4)；无有效差异时 advantage 接近0。
+         advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
+ 
++        # STUDY: rollout 记录实际 response token 区 [N,R] bool，避免仅凭 pad ID 区分 EOS 与 padding。
+         completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
++        # STUDY: [N,R]，只在实际生成位置查找 EOS。
+         is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
+         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
+         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
++        # STUDY: 位置 [R] 广播 N，与每行 EOS index [N,1] 比较；保留到 EOS 且非 pad 的 token。
+         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
+ 
++        # STUDY: 逐 token log ratio [N,R] 或 [N,T-1]；reference 固定，policy 有梯度。
+         kl_div = ref_per_token_logps - per_token_logps
++        # STUDY: k3 KL 估计项 exp(delta)−delta−1，理论非负；大 logratio 时 exp 可能溢出，需检查 finite。
+         per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
++        # STUDY: 重要性权重 π_current/π_old，shape 与每 token logp 相同；旧策略固定。
+         ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
+         if args.loss_type == "cispo":
++            # STUDY: CISPO 路径对 importance weight 上限裁剪并 detach，只通过后续 logprob 传播梯度。
+             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
++            # STUDY: CISPO：advantage [N]→[N,1] 广播 token 轴；权重 detach，policy logprob 保留梯度。
+             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+         else:
++            # STUDY: GRPO/PPO 风格把 ratio 限制到 [1−eps,1+eps]。
+             clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
++            # STUDY: 未裁剪 surrogate [N,R]，广播每条 completion 的 advantage。
+             per_token_loss1 = ratio * advantages.unsqueeze(1)
++            # STUDY: 裁剪后的 surrogate，shape 不变。
+             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
++            # STUDY: 取两个 surrogate 较小者，含 KL 惩罚后取负转为最小化；正负 advantage 的裁剪行为不同。
+             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
++        # STUDY: 按 response mask 只聚合生成目标，再按候选平均；空序列需防除零，具体是否过滤空行见本行。
+         policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
++        # STUDY: 标量 policy objective+aux；除累积步数，每 microstep backward。
+         loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
++        # STUDY: 对当前 policy/critic 图反传；old/ref/reward 不应产生训练梯度。
+         loss.backward()
+ 
+         if step % args.accumulation_steps == 0 or step == iters:
+             if args.grad_clip > 0:
+                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
++            # STUDY: 累积边界更新参数；rollout engine 若独立持有旧权重需同步。
+             optimizer.step()
+             scheduler.step()
++            # STUDY: 清空累计梯度，避免下一窗口重复更新。
+             optimizer.zero_grad()
+ 
+         if step % args.log_interval == 0 or step == iters:
+@@ -178,6 +214,7 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出当前 policy 半精度权重；不是完整恢复所需的所有状态。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
+                          epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scheduler=scheduler)
+@@ -262,8 +299,10 @@ if __name__ == "__main__":
+     model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+     # Reference模型
+     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
++    # STUDY: 冻结参考模型并关闭 dropout；reference 与 old policy 不是同一个概念。
+     ref_model = ref_model.eval().requires_grad_(False)
+     # Reward模型
++    # STUDY: 加载独立奖励模型，只使用可信权重；显存和推理开销需单独计入。
+     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
+     # Rollout引擎（可插拔替换，只负责 policy 推理）
+     rollout_engine = create_rollout_engine(
+diff --git a/trainer/train_lora.py b/trainer/train_lora.py
+index a526b6ccfe2adee9d08fae3307f42441bcd05abf..542f86692c25fe536083d68e392456f3524e8423 100644
+--- a/trainer/train_lora.py
++++ b/trainer/train_lora.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: LoRA SFT：加载 full_sft→apply_lora→冻结基础参数→仅 LoRA optimizer→adapter checkpoint。前向仍需 base 权重，显存节省主要在梯度/optimizer 状态。
+ import os
+ import sys
+ 
+@@ -22,31 +25,48 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: 输入 lora_params 作为梯度裁剪/优化器目标；训练数据仍是 SFT [B,T]，副作用只更新未冻结参数。
+ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
+     start_time = time.time()
+     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
++        # STUDY: DataLoader CPU int64 [B,T]→训练 device；传输可能同步，pin_memory/non_blocking 需成对分析。
+         input_ids = input_ids.to(args.device)
++        # STUDY: 同形 [B,T] 目标 ID 或 -100；标签不需要梯度，模型内部 next-token shift。
+         labels = labels.to(args.device)
++        # STUDY: 按全局 microstep 计算学习率；与 optimizer 实际更新步数不同，累积变化会影响调度。
+         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
++        # STUDY: 修改每个参数组当前 lr，AdamW 更新时读取；不是重新初始化 optimizer。
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = lr
+ 
++        # STUDY: 混合精度上下文只影响符合 autocast 规则的算子；CPU 通常 nullcontext，不能把所有参数视为半精度。
+         with autocast_ctx:
++            # STUDY: 模型 forward：[B,T]→logits [B,T,V]，内部 shift 后 CE；aux_loss 为 MoE 标量。
+             res = model(input_ids, labels=labels)
++            # STUDY: CE 与专家负载辅助项相加为标量，dense aux 为0。
+             loss = res.loss + res.aux_loss
++            # STUDY: 除以累积步数 A；每 microbatch backward，完整窗口近似平均梯度；末尾不足窗口或有效 token 数不等时并非精确全局 token 平均。
+             loss = loss / args.accumulation_steps
+ 
++        # STUDY: FP16 GradScaler 先放大 loss，反传累积到参数.grad；BF16/CPU 通常关闭 scaler。
+         scaler.scale(loss).backward()
+ 
++        # STUDY: 累积边界/末步才更新；保存恢复也应关注是否位于完整更新边界。
+         if step % args.accumulation_steps == 0 or step == iters:
++            # STUDY: 先恢复真实梯度尺度，后续 clip 阈值才有物理意义。
+             scaler.unscale_(optimizer)
++            # STUDY: 对参数梯度整体 L2 norm 裁剪，限制更新幅度，不是裁剪每个 logits。
+             torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
++            # STUDY: 若梯度有限，执行 optimizer 更新；FP16 溢出时可能跳过该步。
+             scaler.step(optimizer)
++            # STUDY: 更新动态 loss scale，依据溢出检测调整。
+             scaler.update()
++            # STUDY: 清理上一累积窗口的梯度；set_to_none=True 可减少写入，不等同把所有参数置0。
+             optimizer.zero_grad(set_to_none=True)
+ 
+         if step % args.log_interval == 0 or step == iters:
+             spend_time = time.time() - start_time
++            # STUDY: 从标量取 Python 数，可能 GPU 同步；乘累积因子只用于还原显示尺度。
+             current_loss = loss.item() * args.accumulation_steps
+             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
+             current_logits_loss = current_loss - current_aux_loss
+@@ -55,13 +75,19 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
+             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
+             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
+ 
++        # STUDY: 主进程写 checkpoint，避免 DDP rank 同时写文件；不自动保证处在累积更新边界。
+         if (step % args.save_interval == 0 or step == iters) and is_main_process():
++            # STUDY: 暂时关闭 dropout 等训练行为；保存 state_dict 不需要反向计算。
+             model.eval()
+             moe_suffix = '_moe' if lm_config.use_moe else ''
++            # STUDY: adapter 路径独立于 base 权重；部署需相同 base 或合并。
+             lora_save_path = f'{args.save_dir}/{args.lora_name}_{lm_config.hidden_size}{moe_suffix}.pth'
+             # LoRA只保存LoRA权重
++            # STUDY: 只保存低秩增量及 scaling buffer，非完整模型。
+             save_lora(model, lora_save_path)
++            # STUDY: 保存/恢复训练状态；路径、hidden_size、MoE 配置须匹配，见 trainer_utils。
+             lm_checkpoint(lm_config, weight=args.lora_name, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
++            # STUDY: 恢复训练模式，否则下一轮 dropout 等行为会不同。
+             model.train()
+ 
+         del input_ids, labels, res, loss
+@@ -96,19 +122,24 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+ 
+     # ========== 1. 初始化环境和随机种子 ==========
++    # STUDY: 若由 torchrun 启动则初始化 NCCL；每 rank 绑定本地 GPU，否则单进程。
+     local_rank = init_distributed_mode()
+     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
+     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+     
+     # ========== 2. 配置目录、模型参数、检查ckp ==========
+     os.makedirs(args.save_dir, exist_ok=True)
++    # STUDY: 将 CLI hidden_size/layers/use_moe 转结构配置；其他 head/词表默认值来自 MiniMindConfig。
+     lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
++    # STUDY: 可选读取 resume 文件；模型/optimizer/epoch/step 等状态，与 from_weight 初始加载不是同一概念。
+     ckp_data = lm_checkpoint(lm_config, weight=args.lora_name, save_dir='../checkpoints') if args.from_resume==1 else None
+     
+     # ========== 3. 设置混合精度 ==========
+     device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
++    # STUDY: 根据 GPU 原生 BF16 能力回退 FP16；设备与 torch 版本仍需验证。
+     args.dtype = resolve_dtype(args.dtype, args.device)
+     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
++    # STUDY: CUDA 使用 autocast，CPU 不启用该 CUDA AMP 路径。
+     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+     
+     # ========== 4. 配wandb ==========
+@@ -121,7 +152,9 @@ if __name__ == "__main__":
+         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
+     
+     # ========== 5. 定义模型、应用LoRA、冻结非LoRA参数 ==========
++    # STUDY: 创建模型与 tokenizer，from_weight=none 不加载权重；其他值解析 out 中指定文件。
+     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
++    # STUDY: 注入低秩模块后才枚举可训练参数；当前上游选择方形线性层。
+     apply_lora(model, rank=args.lora_rank, lora_alpha=args.lora_alpha)
+     
+     # 统计参数
+@@ -135,39 +168,52 @@ if __name__ == "__main__":
+     lora_params = []
+     for name, param in model.named_parameters():
+         if 'lora' in name:
++            # STUDY: 只允许 adapter 参数产生梯度；base 的激活计算仍必要。
+             param.requires_grad = True
+             lora_params.append(param)
+         else:
++            # STUDY: 冻结基础权重，autograd 仍可能通过其操作把梯度传播到 adapter。
+             param.requires_grad = False
+     
+     # ========== 6. 定义数据和优化器 ==========
++    # STUDY: Dataset 是样本级生产者，DataLoader 组 batch；检查数据 schema、截断及监督 token。
+     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
++    # STUDY: DDP 划分样本，各 rank batch 独立；每轮 set_epoch 控制 shuffle。
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
++    # STUDY: 只对 FP16 开启动态缩放；不是每次都执行真实 optimizer step。
+     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
++    # STUDY: 仅为 adapter 创建 AdamW 状态，减少训练内存。
+     optimizer = optim.AdamW(lora_params, lr=args.learning_rate)
+     
+     # ========== 7. 从ckp恢复状态 ==========
+     start_epoch, start_step = 0, 0
+     if ckp_data:
++        # STUDY: 恢复训练权重；同一架构才可一致加载。
+         model.load_state_dict(ckp_data['model'], strict=False)
++        # STUDY: 恢复动量与参数组 step，不等价只恢复权重。
+         optimizer.load_state_dict(ckp_data['optimizer'])
+         if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
+         start_epoch = ckp_data['epoch']
+         start_step = ckp_data.get('step', 0)
+     
+     # ========== 8. 编译和分布式包装 ==========
++    # STUDY: 可选 torch.compile，首次编译有开销且可能影响可调试性；先关闭验证正确性。
+     if args.use_compile == 1:
+         args.use_compile = 0
+         Logger('[LoRA] monkey-patch forward 与 torch.compile 不兼容，use_compile 已自动关闭')
+     if dist.is_initialized():
++        # STUDY: 每 rank 持有模型副本，梯度 all-reduce；不是张量/流水线切分。
+         model = DistributedDataParallel(model, device_ids=[local_rank])
+     
+     # ========== 9. 开始训练 ==========
++    # STUDY: 从恢复 epoch 开始，注意 start_step 对当前轮采样的影响。
+     for epoch in range(start_epoch, args.epochs):
+         train_sampler and train_sampler.set_epoch(epoch)
+         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
+         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
++        # STUDY: 按 sampler 的索引组 batch 并跳过恢复前已消费批次；不能保证恢复全部随机状态。
+         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
++        # STUDY: 组定长张量为 [B,T]；worker 数与数据加载、内存和随机性相关。
+         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+         if skip > 0: 
+             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+@@ -178,4 +224,5 @@ if __name__ == "__main__":
+     # ========== 10. 清理分布进程 ==========
+     if dist.is_initialized():
+         dist.barrier()
++        # STUDY: 释放通信进程组，所有 rank 应正常结束；故障恢复需要额外工程。
+         dist.destroy_process_group()
+\ No newline at end of file
+diff --git a/trainer/train_ppo.py b/trainer/train_ppo.py
+index 98c7b01fa218c34bc6b44145a7ca5c7b3c37fd48..fd98b9f9b6d44d147d8eb0b588f1fa9b26b4b811 100644
+--- a/trainer/train_ppo.py
++++ b/trainer/train_ppo.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: PPO actor-critic：采样→reward+KL→critic value→GAE/returns→多轮 minibatch PPO clip + value loss→actor/critic 更新。B=prompt batch，P/R=prompt/response 长度，T=P+R，V=词表。old logp/value 固定于 rollout，reference 固定。
+ import os
+ import sys
+ 
+@@ -27,12 +30,14 @@ warnings.filterwarnings('ignore')
+ 
+ 
+ # 自定义的Critic模型，继承自MiniMindLM
++# STUDY: 在 MiniMind 主干 hidden [B,T,D] 上附加 value head，每位置预测标量价值；不是词表概率。
+ class CriticModel(MiniMindForCausalLM):
+     def __init__(self, params):
+         super().__init__(params)
+         # lm_head 不参与 forward，仅靠 tie_word_embeddings 与 embed_tokens 共享权重，解绑后 DDP 会报未使用参数
+         self.value_head = nn.Linear(params.hidden_size, 1)
+ 
++    # STUDY: 输入 [B,T]，返回每位置 value [B,T]（见 value head）；价值训练需要与 action logp 对齐。
+     def forward(self, input_ids=None, attention_mask=None, **kwargs):
+         # 使用基础模型获取隐藏状态
+         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+@@ -42,6 +47,7 @@ class CriticModel(MiniMindForCausalLM):
+         return values
+ 
+ 
++# STUDY: prompt/response→每条标量 reward [B]；规则/reward model 不参与 actor 梯度。
+ def calculate_rewards(prompts, responses, reward_model):
+     rewards = torch.zeros(len(responses), device=args.device)
+ 
+@@ -69,6 +75,7 @@ def calculate_rewards(prompts, responses, reward_model):
+     return rewards
+ 
+ 
++# STUDY: 每 batch rollout 后固定 old logp/value；计算 GAE/return；minibatch 多轮更新 actor/critic，分别管理优化器与 scheduler。
+ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_scheduler, critic_scheduler, reward_model, start_step=0, wandb=None):
+     actor_model.train()
+     critic_model.train()
+@@ -76,6 +83,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+ 
+     for step, batch in enumerate(loader, start=start_step + 1):
+         prompts = batch["prompt"]  # list[str], length B
++        # STUDY: 左 pad prompt [B,P]，对应 attention_mask；生成结果需要记录实际 response 长度。
+         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=args.max_seq_len,
+                         padding_side="left").to(args.device)  # input_ids: [B, P], attention_mask: [B, P]
+ 
+@@ -90,7 +98,9 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+         completion_ids = rollout_result.completion_ids
+         prompt_lens = rollout_result.prompt_lens.to(args.device)
+         responses_text = rollout_result.completions
++        # STUDY: 行为策略在采样时的 [B,R] logp，更新期间必须固定。
+         old_resp_logp = rollout_result.per_token_logps.to(args.device)
++        # STUDY: 每序列标量 reward [B]；后续分配到 token reward 并加入 KL shaping。
+         rewards = calculate_rewards(prompts, responses_text, reward_model)  # [B]
+ 
+         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
+@@ -113,35 +123,50 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+         resp_labels = completion_ids
+         resp_idx = torch.arange(resp_labels.size(1), device=gen_out.device).unsqueeze(0)
+         logp_pos = prompt_lens.unsqueeze(1) - 1 + resp_idx
++        # STUDY: 实际 completion mask [B,R] bool；不把填充 token 纳入策略/价值 loss。
+         resp_pad_mask = rollout_result.completion_mask.to(args.device).bool()
+         full_mask.scatter_(1, logp_pos + 1, resp_pad_mask.to(full_mask.dtype))
++        # STUDY: 沿 R 求和 [B]，并寻找有效 EOS；空 response 需要特殊处理。
+         resp_lengths = resp_pad_mask.sum(dim=1); valid_resp = resp_lengths > 0; eos_mask = resp_labels.eq(tokenizer.eos_token_id) & resp_pad_mask
+         has_eos = eos_mask.any(dim=1); eos_pos = torch.argmax(eos_mask.int(), dim=1)
++        # STUDY: 沿 R 求和 [B]，并寻找有效 EOS；空 response 需要特殊处理。
+         resp_lengths = torch.where(has_eos, eos_pos + 1, resp_lengths).long().clamp(min=1)
++        # STUDY: 位置 [R] 与长度 [B,1] 广播，保留有效 response [B,R]。
+         resp_policy_mask = ((resp_idx < resp_lengths.unsqueeze(1)) & resp_pad_mask).float()
++        # STUDY: 与 policy mask 初值相同的独立副本，价值目标也排除 pad。
+         resp_value_mask = resp_policy_mask.clone()
+ 
+         with torch.no_grad():  # Rollout阶段只需推理获取old_logp和old_values，切断梯度省显存
+             critic_for_rollout = critic_model.module if isinstance(critic_model, DistributedDataParallel) else critic_model
++            # STUDY: critic 全序列值 [B,T]，与下一 token action 的决策位置对齐。
+             values_seq = critic_for_rollout(input_ids=gen_out, attention_mask=full_mask)
++            # STUDY: 沿 T gather 指定位置 [B,R] 并乘 mask，作为旧 value baseline。
+             old_resp_values = values_seq.gather(1, logp_pos) * resp_value_mask
+             
++            # STUDY: [B,T-1,V] 沿 V log-softmax，gather 下一 token ID 后取 response 位置 [B,R]。
+             ref_resp_logp = F.log_softmax(ref_model(input_ids=gen_out, attention_mask=full_mask).logits[:, :-1], dim=-1).gather(2, labels.unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+             token_rewards = torch.zeros_like(old_resp_logp)
+             last_idx = resp_lengths - 1  # [B]
+             token_rewards[torch.arange(B, device=args.device)[valid_resp], last_idx[valid_resp]] += rewards[valid_resp]  # 末尾加外部奖励
+ 
++            # STUDY: 沿 R 从末尾向前递推 GAE；lastgaelam [B] 初始化为0。
+             gen_len = old_resp_values.size(1); lastgaelam = torch.zeros(B, device=args.device); advs_rev = []
+             for t in reversed(range(gen_len)):
++                # STUDY: 取下一位置价值，末尾为0；终止/截断的 bootstrap 语义要结合实际 mask。
+                 nv = old_resp_values[:, t + 1] if t < gen_len - 1 else 0.0
++                # STUDY: TD residual δ_t=r_t+γ V_{t+1}−V_t，[B]；GAE 进一步用 γλ 递推。
+                 delta = token_rewards[:, t] + args.gamma * nv - old_resp_values[:, t]
+                 lastgaelam = delta + args.gamma * args.lam * lastgaelam
+                 advs_rev.append(lastgaelam)
+             advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
++            # STUDY: [B,R] 价值监督目标，旧 value + GAE；不通过它反传至旧 critic。
+             returns = advantages + old_resp_values  # [B, R]
+ 
++            # STUDY: 有效 token 加权均值，分母 mask sum clamp 防空。
+             adv_mean = (advantages * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
++            # STUDY: 在有效 token 上计算方差，不能直接把 padding 当0样本参与统计。
+             adv_var = ((advantages - adv_mean) ** 2 * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
++            # STUDY: 归一化 advantage [B,R]，rsqrt 增加 epsilon；无效位置置0。
+             advantages = (advantages - adv_mean) * torch.rsqrt(adv_var + 1e-8) * resp_policy_mask
+ 
+         mb_size = max(1, min(args.mini_batch_size, B))
+@@ -160,12 +185,16 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+             for i in range(0, B, mb_size):
+                 inds = b_inds[i:i + mb_size]
+                 
++                # STUDY: minibatch Bm 的 critic 值 [Bm,T]。
+                 mb_values_seq = critic_model(input_ids=gen_out[inds], attention_mask=full_mask[inds])
++                # STUDY: gather action 决策位置得到 [Bm,R]，用于 value loss。
+                 mb_resp_values = mb_values_seq.gather(1, logp_pos[inds])
+ 
+                 with autocast_ctx:
+                     res = actor_model(input_ids=gen_out[inds], attention_mask=full_mask[inds])
++                    # STUDY: MoE auxiliary 标量；dense 为0。与策略 loss 一同优化。
+                     aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
++                    # STUDY: 当前 actor [Bm,T,V]→所采样 token logp [Bm,R]，不是重新采样。
+                     mb_resp_logp = F.log_softmax(res.logits[:, :-1], dim=-1).gather(2, labels[inds].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos[inds])
+ 
+                 log_ratio = mb_resp_logp - old_resp_logp[inds]
+@@ -182,6 +211,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+                                f"ratio_min={torch.exp(_lrv).min().item():.6f} "
+                                f"dropout={getattr(lm_config, 'dropout', None)} "
+                                f"training={actor_model.training}")
++                # STUDY: 基于 old/current logratio 的平方近似 KL，mask 后按有效 token 平均。
+                 approx_kl = (0.5 * (log_ratio ** 2) * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
+                 
+                 # 同步各卡的 approx_kl，防止某卡 break 而其它卡继续导致 DDP 死锁
+@@ -192,15 +222,18 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+                 if approx_kl_val > args.early_stop_kl:
+                     stop_ppo = True
+                 
++                # STUDY: 当前/old policy ratio [Bm,R]，旧策略固定。
+                 ratio = torch.exp(log_ratio)
+                 clipfrac = ((((ratio - 1.0).abs() > args.clip_epsilon).float() * resp_policy_mask[inds]).sum()
+                             / resp_policy_mask[inds].sum().clamp(min=1))
+                 kl_ref_penalty = ((torch.exp(ref_resp_logp[inds] - mb_resp_logp) - (ref_resp_logp[inds] - mb_resp_logp) - 1.0)
+                                   * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
++                # STUDY: 最小化负 surrogate：等价取 clipped/unclipped reward surrogate 的较小值，按 mask 归约。
+                 policy_loss = ((torch.max(-advantages[inds] * ratio,
+                                           -advantages[inds] * torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon))
+                                * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
+                                + args.kl_coef * kl_ref_penalty)
++                # STUDY: 比较 value 未裁剪/裁剪误差平方，取较大者；0.5 系数；mask 避免 pad 干扰。
+                 value_loss = 0.5 * (torch.max((mb_resp_values - returns[inds]) ** 2,
+                                               (torch.clamp(mb_resp_values, old_resp_values[inds] - args.cliprange_value,
+                                                            old_resp_values[inds] + args.cliprange_value) - returns[inds]) ** 2)
+@@ -211,10 +244,13 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+ 
+                 # 早停时必须保证 forward-backward 闭环，故只截断 loss 不中断 DDP 通信
+                 if stop_ppo:
++                    # STUDY: actor loss + value loss 系数 + aux；此文件存在跳过/累积等分支，不应将任意一次 backward 当更新完成。
+                     loss = (policy_loss + args.vf_coef * value_loss + aux_loss) * 0.0
+                 else:
++                    # STUDY: actor loss + value loss 系数 + aux；此文件存在跳过/累积等分支，不应将任意一次 backward 当更新完成。
+                     loss = (policy_loss + args.vf_coef * value_loss + aux_loss) / args.accumulation_steps
+                 
++                # STUDY: 对当前 policy/critic 图反传；old/ref/reward 不应产生训练梯度。
+                 loss.backward()
+ 
+                 policy_loss_sum += policy_loss.item()
+@@ -230,7 +266,9 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+                 if grad_accum_step % args.accumulation_steps == 0:
+                     clip_grad_norm_(actor_model.parameters(), args.grad_clip)
+                     clip_grad_norm_(critic_model.parameters(), args.grad_clip)
++                    # STUDY: 只更新 actor 参数；critic 使用独立优化器。
+                     actor_optimizer.step()
++                    # STUDY: 更新价值网络参数，影响下一次 rollout GAE。
+                     critic_optimizer.step()
+                     actor_scheduler.step()
+                     critic_scheduler.step()
+@@ -240,7 +278,9 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+         if grad_accum_step % args.accumulation_steps != 0:
+             clip_grad_norm_(actor_model.parameters(), args.grad_clip)
+             clip_grad_norm_(critic_model.parameters(), args.grad_clip)
++            # STUDY: 只更新 actor 参数；critic 使用独立优化器。
+             actor_optimizer.step()
++            # STUDY: 更新价值网络参数，影响下一次 rollout GAE。
+             critic_optimizer.step()
+             actor_scheduler.step()
+             critic_scheduler.step()
+@@ -282,6 +322,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
+             raw_actor = actor_model.module if isinstance(actor_model, DistributedDataParallel) else actor_model
+             raw_actor = getattr(raw_actor, '_orig_mod', raw_actor)
+             actor_state = raw_actor.state_dict()
++            # STUDY: 导出当前 policy 半精度权重；不是完整恢复所需的所有状态。
+             torch.save({k: v.half().cpu() for k, v in actor_state.items()}, ckp)
+             
+             # 使用 lm_checkpoint 保存完整状态（包括 critic）
+@@ -373,6 +414,7 @@ if __name__ == "__main__":
+     # Actor模型
+     actor_model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
++    # STUDY: 冻结参考模型并关闭 dropout；reference 与 old policy 不是同一个概念。
+     ref_model = ref_model.eval().requires_grad_(False)
+     moe_suffix = '_moe' if lm_config.use_moe else ''
+     ckp = f'{args.save_dir}/{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+@@ -380,6 +422,7 @@ if __name__ == "__main__":
+     critic_model = CriticModel(lm_config)
+     critic_model.load_state_dict(state_dict, strict=False)
+     critic_model = critic_model.to(args.device)
++    # STUDY: 加载独立奖励模型，只使用可信权重；显存和推理开销需单独计入。
+     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
+     # Rollout引擎
+     rollout_engine = create_rollout_engine(
+diff --git a/trainer/train_pretrain.py b/trainer/train_pretrain.py
+index 679ed5b295ec0f710d8eabbd3228d3a9b2443394..5f3a665d05f63b374df43ffe8c3972f16a6b5ca3 100644
+--- a/trainer/train_pretrain.py
++++ b/trainer/train_pretrain.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 原始权重训练：__main__ 配置/设备/seed→init_model→PretrainDataset→DataLoader→train_epoch→AdamW/checkpoint。B=每 rank microbatch，T=序列长度，V=词表，A=累积步数；forward/CE/aux 后更新。默认 from_weight=none；数据路径相对 trainer/。
+ import os
+ import sys
+ 
+@@ -21,33 +24,50 @@ from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint
+ warnings.filterwarnings('ignore')
+ 
+ 
++# STUDY: 输入 epoch、loader、总 microsteps、可选 start_step；读全局 model/optimizer/args/scaler，修改权重/梯度/学习率并写日志/文件。最后一个 step 也触发更新。每个 batch 见下方 shape。
+ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+     start_time = time.time()
+     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
++        # STUDY: DataLoader CPU int64 [B,T]→训练 device；传输可能同步，pin_memory/non_blocking 需成对分析。
+         input_ids = input_ids.to(args.device)
++        # STUDY: 同形 [B,T] 目标 ID 或 -100；标签不需要梯度，模型内部 next-token shift。
+         labels = labels.to(args.device)
++        # STUDY: 按全局 microstep 计算学习率；与 optimizer 实际更新步数不同，累积变化会影响调度。
+         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
++        # STUDY: 修改每个参数组当前 lr，AdamW 更新时读取；不是重新初始化 optimizer。
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = lr
+ 
++        # STUDY: 混合精度上下文只影响符合 autocast 规则的算子；CPU 通常 nullcontext，不能把所有参数视为半精度。
+         with autocast_ctx:
++            # STUDY: 模型 forward：[B,T]→logits [B,T,V]，内部 shift 后 CE；aux_loss 为 MoE 标量。
+             res = model(input_ids, labels=labels)
++            # STUDY: CE 与专家负载辅助项相加为标量，dense aux 为0。
+             loss = res.loss + res.aux_loss
++            # STUDY: 除以累积步数 A；每 microbatch backward，完整窗口近似平均梯度；末尾不足窗口或有效 token 数不等时并非精确全局 token 平均。
+             loss = loss / args.accumulation_steps
+ 
++        # STUDY: FP16 GradScaler 先放大 loss，反传累积到参数.grad；BF16/CPU 通常关闭 scaler。
+         scaler.scale(loss).backward()
+ 
++        # STUDY: 累积边界/末步才更新；保存恢复也应关注是否位于完整更新边界。
+         if step % args.accumulation_steps == 0 or step == iters:
++            # STUDY: 先恢复真实梯度尺度，后续 clip 阈值才有物理意义。
+             scaler.unscale_(optimizer)
++            # STUDY: 对参数梯度整体 L2 norm 裁剪，限制更新幅度，不是裁剪每个 logits。
+             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+ 
++            # STUDY: 若梯度有限，执行 optimizer 更新；FP16 溢出时可能跳过该步。
+             scaler.step(optimizer)
++            # STUDY: 更新动态 loss scale，依据溢出检测调整。
+             scaler.update()
+ 
++            # STUDY: 清理上一累积窗口的梯度；set_to_none=True 可减少写入，不等同把所有参数置0。
+             optimizer.zero_grad(set_to_none=True)
+ 
+         if step % args.log_interval == 0 or step == iters:
+             spend_time = time.time() - start_time
++            # STUDY: 从标量取 Python 数，可能 GPU 同步；乘累积因子只用于还原显示尺度。
+             current_loss = loss.item() * args.accumulation_steps
+             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
+             current_logits_loss = current_loss - current_aux_loss
+@@ -56,21 +76,28 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
+             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
+ 
++        # STUDY: 主进程写 checkpoint，避免 DDP rank 同时写文件；不自动保证处在累积更新边界。
+         if (step % args.save_interval == 0 or step == iters) and is_main_process():
++            # STUDY: 暂时关闭 dropout 等训练行为；保存 state_dict 不需要反向计算。
+             model.eval()
+             moe_suffix = '_moe' if lm_config.use_moe else ''
+             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
++            # STUDY: 解除 DDP 外层包装，使权重键与单卡模型兼容。
+             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+             raw_model = getattr(raw_model, '_orig_mod', raw_model)
+             state_dict = raw_model.state_dict()
++            # STUDY: 导出推理/阶段权重（CPU FP16），不包含完整 optimizer/RNG，不能当 bitwise resume。
+             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
++            # STUDY: 保存/恢复训练状态；路径、hidden_size、MoE 配置须匹配，见 trainer_utils。
+             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
++            # STUDY: 恢复训练模式，否则下一轮 dropout 等行为会不同。
+             model.train()
+             del state_dict
+ 
+         del input_ids, labels, res, loss
+ 
+ 
++# STUDY: 真正训练入口；import 此模块不执行训练，但依赖和全局路径有副作用。
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description="MiniMind Pretraining")
+     parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
+@@ -92,6 +119,7 @@ if __name__ == "__main__":
+     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
+     parser.add_argument('--seed', default=42, type=int, help="随机种子（DDP下每个rank为seed+rank，每轮为seed+epoch）")
+     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="预训练数据路径")
++    # STUDY: none 是随机初始化训练；否则从已有权重继续，不等于 from_resume 恢复 optimizer。
+     parser.add_argument('--from_weight', default='none', type=str, help="基于哪个权重训练，为none则从头开始")
+     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
+     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
+@@ -100,19 +128,25 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+ 
+     # ========== 1. 初始化环境和随机种子 ==========
++    # STUDY: 若由 torchrun 启动则初始化 NCCL；每 rank 绑定本地 GPU，否则单进程。
+     local_rank = init_distributed_mode()
+     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
++    # STUDY: 设置 Python/NumPy/Torch 种子；跨设备、版本和多 worker 不保证完全确定。
+     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))
+     
+     # ========== 2. 配置目录、模型参数、检查ckp ==========
+     os.makedirs(args.save_dir, exist_ok=True)
++    # STUDY: 将 CLI hidden_size/layers/use_moe 转结构配置；其他 head/词表默认值来自 MiniMindConfig。
+     lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
++    # STUDY: 可选读取 resume 文件；模型/optimizer/epoch/step 等状态，与 from_weight 初始加载不是同一概念。
+     ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
+     
+     # ========== 3. 设置混合精度 ==========
+     device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
++    # STUDY: 根据 GPU 原生 BF16 能力回退 FP16；设备与 torch 版本仍需验证。
+     args.dtype = resolve_dtype(args.dtype, args.device)
+     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
++    # STUDY: CUDA 使用 autocast，CPU 不启用该 CUDA AMP 路径。
+     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+     
+     # ========== 4. 配wandb ==========
+@@ -125,34 +159,47 @@ if __name__ == "__main__":
+         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
+     
+     # ========== 5. 定义模型、数据、优化器 ==========
++    # STUDY: 创建模型与 tokenizer，from_weight=none 不加载权重；其他值解析 out 中指定文件。
+     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
++    # STUDY: Dataset 是样本级生产者，DataLoader 组 batch；检查数据 schema、截断及监督 token。
+     train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
++    # STUDY: DDP 划分样本，各 rank batch 独立；每轮 set_epoch 控制 shuffle。
+     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
++    # STUDY: 只对 FP16 开启动态缩放；不是每次都执行真实 optimizer step。
+     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
++    # STUDY: 优化器保存一阶/二阶矩，与权重一起决定续训状态；只传可训练参数时才节省相应状态。
+     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+     
+     # ========== 6. 从ckp恢复状态 ==========
+     start_epoch, start_step = 0, 0
+     if ckp_data:
++        # STUDY: 恢复训练权重；同一架构才可一致加载。
+         model.load_state_dict(ckp_data['model'])
++        # STUDY: 恢复动量与参数组 step，不等价只恢复权重。
+         optimizer.load_state_dict(ckp_data['optimizer'])
+         if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
+         start_epoch = ckp_data['epoch']
+         start_step = ckp_data.get('step', 0)
+     
+     # ========== 7. 编译和分布式包装 ==========
++    # STUDY: 可选 torch.compile，首次编译有开销且可能影响可调试性；先关闭验证正确性。
+     if args.use_compile == 1:
+         model = torch.compile(model)
+         Logger('torch.compile enabled')
+     if dist.is_initialized():
++        # STUDY: 每 rank 持有模型副本，梯度 all-reduce；不是张量/流水线切分。
+         model = DistributedDataParallel(model, device_ids=[local_rank])
+     
+     # ========== 8. 开始训练 ==========
++    # STUDY: 从恢复 epoch 开始，注意 start_step 对当前轮采样的影响。
+     for epoch in range(start_epoch, args.epochs):
+         train_sampler and train_sampler.set_epoch(epoch)
++        # STUDY: 设置 Python/NumPy/Torch 种子；跨设备、版本和多 worker 不保证完全确定。
+         setup_seed(args.seed + epoch); indices = torch.randperm(len(train_ds)).tolist()
+         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
++        # STUDY: 按 sampler 的索引组 batch 并跳过恢复前已消费批次；不能保证恢复全部随机状态。
+         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
++        # STUDY: 组定长张量为 [B,T]；worker 数与数据加载、内存和随机性相关。
+         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+         if skip > 0: 
+             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+@@ -163,4 +210,5 @@ if __name__ == "__main__":
+     # ========== 9. 清理分布进程 ==========
+     if dist.is_initialized():
+         dist.barrier()
++        # STUDY: 释放通信进程组，所有 rank 应正常结束；故障恢复需要额外工程。
+         dist.destroy_process_group()
+\ No newline at end of file
+diff --git a/trainer/train_tokenizer.py b/trainer/train_tokenizer.py
+index 682fd77576db776f3b589626cc4d7a5561c73024..bb6d8a3ffab23a03245def00a62e0c2c621cc59a 100644
+--- a/trainer/train_tokenizer.py
++++ b/trainer/train_tokenizer.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: Tokenizer 训练工具：读取 JSONL 文本→ByteLevel BPE trainer→预留特殊 token→保存 tokenizer.json/config→encode/decode/chat template 验证。没有模型梯度；输出词表 ID 映射必须与模型 V、checkpoint 和数据一致。运行原入口前核对文件顶部路径常量。
+ # 注：不建议再重复训练tokenizer（“词典”），MiniMind已自带，此脚本仅供学习和参考。基于不同词典训练的模型将导致输出完全不统一，降低社区的模型复用性
+ # Note: It is not recommended to re-train the tokenizer. MiniMind already includes one. This script is for learning and reference only. Training models with different tokenizers will lead to inconsistent outputs and reduce model reusability in the community.
+ import os
+@@ -10,6 +13,7 @@ VOCAB_SIZE = 6400
+ SPECIAL_TOKENS_NUM = 36
+ MAX_LINES = 0  # 0 表示读取全部；设为正数则只取前 N 条（快速试跑）
+ 
++# STUDY: 按 data_path 逐行解析 JSONL 并产出 text，限制 max_lines；迭代方式避免一次性读全部语料。
+ def get_texts(data_path, max_lines=MAX_LINES):
+     """逐行产出用于训练 BPE 的文本，兼容两种主线数据格式。
+ 
+@@ -24,6 +28,7 @@ def get_texts(data_path, max_lines=MAX_LINES):
+             if max_lines and used >= max_lines:
+                 break
+             try:
++                # STUDY: 逐行解码 JSON；无效行/缺失 text 的处理影响训练语料。
+                 data = json.loads(line)
+             except json.JSONDecodeError:
+                 continue
+@@ -42,6 +47,7 @@ def get_texts(data_path, max_lines=MAX_LINES):
+             f'继续训练只会得到一个空词表。'
+         )
+ 
++# STUDY: 输入数据路径、输出目录、目标 vocab_size、特殊 token 数；训练 BPE 并写入 tokenizer 文件，不修改模型权重。
+ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM):
+     tokenizer = Tokenizer(models.BPE())
+     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+@@ -58,23 +64,29 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
+         "<tool_response>", "</tool_response>",
+         "<think>", "</think>"
+     ]
++    # STUDY: 预留特殊 token 槽位，减少后续工具/角色标记与普通词表冲突；需非负。
+     num_buffer = special_tokens_num - len(special_tokens_list + additional_tokens_list)
+     buffer_tokens = [f"<|buffer{i}|>" for i in range(1, num_buffer + 1)] # 预留一定数量的token位置
++    # STUDY: 特殊 token 顺序决定 ID；后续模型 BOS/EOS/pad 配置须一致。
+     all_special_tokens = special_tokens_list + additional_tokens_list + buffer_tokens
+     trainer = trainers.BpeTrainer(
+         vocab_size=vocab_size,
+         show_progress=True,
++        # STUDY: 保留字节级初始字母表；BPE 在字节或预分词单元上合并，不是简单按汉字切分。
+         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+         special_tokens=all_special_tokens
+     )
+     texts = get_texts(data_path)
++    # STUDY: 遍历文本，统计并合并高频相邻符号，生成 vocab/merges；这是统计训练，不使用反向传播。
+     tokenizer.train_from_iterator(texts, trainer=trainer)
+     tokenizer.decoder = decoders.ByteLevel()
++    # STUDY: 注册特殊标记，以便 encode/decode 区别普通文本；检查新增 ID 是否超模型词表。
+     tokenizer.add_special_tokens(special_tokens_list)
+ 
+     os.makedirs(tokenizer_dir, exist_ok=True)
+     tokenizer.save(os.path.join(tokenizer_dir, "tokenizer.json"))
+     tokenizer.model.save(tokenizer_dir)
++    # STUDY: 保存实际 tokenizer 图与词表；config/chat template 也需成套版本化。
+     tokenizer_json_path = os.path.join(tokenizer_dir, "tokenizer.json")
+     with open(tokenizer_json_path, 'r', encoding='utf-8') as f:
+         tokenizer_data = json.load(f)
+@@ -126,6 +138,7 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
+         json.dump(config, f, ensure_ascii=False, indent=4)
+     print("Tokenizer training completed.")
+ 
++# STUDY: 加载指定输出目录，验证编码/解码、模板和压缩比；不能只以字符/token 比判断语言质量。
+ def eval_tokenizer(tokenizer_dir):
+     from transformers import AutoTokenizer
+     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
+@@ -136,6 +149,7 @@ def eval_tokenizer(tokenizer_dir):
+         {"role": "user", "content": '你到底来自哪里？'},
+         {"role": "assistant", "content": '我来自地球'}
+     ]
++    # STUDY: 将角色与工具/思考格式序列化；模板与 SFTDataset 的 assistant 边界必须配套。
+     new_prompt = tokenizer.apply_chat_template(
+         messages,
+         tokenize=False
+@@ -166,6 +180,7 @@ def eval_tokenizer(tokenizer_dir):
+         encoded = tokenizer.encode(text)
+         token_count = len(encoded)
+         char_count = len(text)
++        # STUDY: 字符数/token 数是压缩率指标，不同语言和语料不可直接横比。
+         compression_ratio = char_count / token_count
+         total_compression += compression_ratio
+         print(f"样本 {i+1} | 字符数: {char_count:4} | Tokens: {token_count:3} | 压缩率: {compression_ratio:.2f}")
+diff --git a/trainer/trainer_utils.py b/trainer/trainer_utils.py
+index ee1e692a4b3eab97c0b3b0395b8d2eea12ce9570..64e7129806f3bad184e9e6f10afb18f27ae6cbc4 100644
+--- a/trainer/trainer_utils.py
++++ b/trainer/trainer_utils.py
+@@ -1,3 +1,6 @@
++# STUDY: 教学注释版；仅增加标记注释，不修改上游执行语句。
++# STUDY: jingyaogong/minimind @ 96de8920ad12d888fb5c1c8ab4a42065f4c2ed98，Apache-2.0；见 ../LICENSE。
++# STUDY: 共享训练基础设施：参数统计、设备/dtype、LR、DDP、seed、checkpoint、采样恢复、奖励模型和受限数学解析。调用者为各训练脚本。环境/磁盘/进程组均有副作用；加载 checkpoint 与 reward model 只使用可信来源。
+ """
+ 训练工具函数集合
+ """
+@@ -19,7 +22,9 @@ from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassific
+ from model.model_minimind import MiniMindForCausalLM
+ 
+ # ======== 模型参数量 ========
++# STUDY: 统计总参数与近似激活参数（MoE 每 token 选部分专家）；单位百万，不等同实际 FLOPs 或显存。
+ def get_model_params(model, config):
++    # STUDY: numel 计元素数，共享参数通常被 parameters() 去重；不是字节数。
+     total = sum(p.numel() for p in model.parameters()) / 1e6
+     n_routed = getattr(config, 'n_routed_experts', getattr(config, 'num_experts', 0))
+     n_active = getattr(config, 'num_experts_per_tok', 0)
+@@ -27,23 +32,27 @@ def get_model_params(model, config):
+     expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.experts.0.' in n) / 1e6
+     shared_expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.shared_experts.0.' in n) / 1e6
+     base = total - (expert * n_routed) - (shared_expert * n_shared)
++    # STUDY: 近似 active 参数；路由与 batch 实际分布决定执行开销。
+     active = base + (expert * n_active) + (shared_expert * n_shared)
+     if active < total: Logger(f'Model Params: {total:.2f}M-A{active:.2f}M')
+     else: Logger(f'Model Params: {total:.2f}M')
+ 
+ 
+ # ======== 主进程判断 ========
++# STUDY: 无 DDP 或全局 rank0 返回 True，控制日志/保存。
+ def is_main_process():
+     return not dist.is_initialized() or dist.get_rank() == 0
+ 
+ 
+ # ======== 日志 ========
++# STUDY: 只主进程 print，避免多 rank 重复。
+ def Logger(content):
+     if is_main_process():
+         print(content)
+ 
+ 
+ # ======== 混合精度类型 ========
++# STUDY: CUDA 原生 BF16 支持检测，必要时返回 float16；非 CUDA/其他 dtype 保持原值。
+ def resolve_dtype(dtype, device):
+     if dtype != "bfloat16" or not torch.cuda.is_available() or torch.device(device).type != "cuda":
+         return dtype
+@@ -54,20 +63,26 @@ def resolve_dtype(dtype, device):
+ 
+ 
+ # ======== 学习率 ========
++# STUDY: step/total_steps、峰值 lr、warmup_ratio→当前标量 lr；线性 warmup 后余弦衰减至 0.1×lr。
+ def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
++    # STUDY: 正 warmup_ratio 至少一个 step，0 表示不 warmup；调用者传 microstep。
+     warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
+     # Training loops pass one-based steps; step 0 is before the first update.
+     if warmup > 0 and current_step <= warmup:
+         return lr * current_step / warmup
++    # STUDY: 将 warmup 后进度映射到 [0,π]；max(1,...) 防分母0。
+     angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
++    # STUDY: 余弦从峰值到 10% 下限；不是衰减到0。
+     return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
+ 
+ 
+ # ======== 分布式初始化 ========
++# STUDY: 读取 RANK/LOCAL_RANK；torchrun 时创建 NCCL 进程组并绑卡；单进程返回0。
+ def init_distributed_mode():
+     if int(os.environ.get("RANK", -1)) == -1:
+         return 0  # 非DDP模式
+ 
++    # STUDY: 所有 rank 必须一致进入 collective 初始化，通信异常需要外部处理。
+     dist.init_process_group(backend="nccl")
+     local_rank = int(os.environ["LOCAL_RANK"])
+     torch.cuda.set_device(local_rank)
+@@ -75,6 +90,7 @@ def init_distributed_mode():
+ 
+ 
+ # ======== 随机种子 ========
++# STUDY: 设置随机种子与 cuDNN 标志；不保证跨硬件或所有算子确定性。
+ def setup_seed(seed: int):
+     random.seed(seed)
+     np.random.seed(seed)
+@@ -86,6 +102,7 @@ def setup_seed(seed: int):
+ 
+ 
+ # ======== 断点保存与续训 ========
++# STUDY: model 非 None 时写权重+resume，None 时尝试读取 resume；记录 epoch/step/world_size 和可选 scaler 等。非任意 microstep 精确恢复；未保存完整 RNG/未提交梯度。
+ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+     os.makedirs(save_dir, exist_ok=True)
+     moe_path = '_moe' if lm_config.use_moe else ''
+@@ -95,9 +112,11 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
+     if model is not None:
+         raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+         raw_model = getattr(raw_model, '_orig_mod', raw_model)
++        # STUDY: 将权重移到 CPU；占 host 内存；resume 保留原 dtype，导出另转 FP16。
+         state_dict = {k: v.cpu() for k, v in raw_model.state_dict().items()}
+         ckp_tmp = ckp_path + '.tmp'
+         torch.save({k: v.half() for k, v in state_dict.items()}, ckp_tmp)
++        # STUDY: 临时文件完成写入后替换目标，减少半写文件风险；不等价所有文件原子事务。
+         os.replace(ckp_tmp, ckp_path)
+         wandb_id = None
+         if wandb:
+@@ -107,6 +126,7 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
+             else:
+                 wandb_id = getattr(wandb, 'id', None)
+ 
++        # STUDY: 字典保存训练状态；optimizer.state_dict 含 moment/step，与纯权重不同。
+         resume_data = {
+             'model': state_dict,
+             'optimizer': optimizer.state_dict(),
+@@ -126,15 +146,18 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
+ 
+         resume_tmp = resume_path + '.tmp'
+         torch.save(resume_data, resume_tmp)
++        # STUDY: resume 单文件替换；仍要验证多文件一致性。
+         os.replace(resume_tmp, resume_path)
+         del state_dict, resume_data
+         torch.cuda.empty_cache()
+     else:  # 加载模式
+         if os.path.exists(resume_path):
++            # STUDY: 可信本地 checkpoint 读取到 CPU；不同 torch 版本的序列化规则可能变化。
+             ckp_data = torch.load(resume_path, map_location='cpu')
+             saved_ws = ckp_data.get('world_size', 1)
+             current_ws = dist.get_world_size() if dist.is_initialized() else 1
+             if saved_ws != current_ws:
++                # STUDY: GPU world_size 变化时近似换算 step；不能保证 sample/梯度轨迹一致。
+                 ckp_data['step'] = ckp_data['step'] * saved_ws // current_ws
+                 Logger(f'GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data["step"]}')
+             return ckp_data
+@@ -142,6 +165,7 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
+ 
+ 
+ # ======== 模型初始化 ========
++# STUDY: 创建 AutoTokenizer + MiniMindForCausalLM；from_weight=none 跳过加载，否则按 prefix/hidden/MoE 定位；输出迁移 device 后的 model 与 tokenizer。
+ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+     model = MiniMindForCausalLM(lm_config)
+@@ -150,6 +174,7 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
+         moe_suffix = '_moe' if lm_config.use_moe else ''
+         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+         weights = torch.load(weight_path, map_location=device)
++        # STUDY: 非严格加载可隐藏缺失/意外键，实验需核对结构和键，不要用不同 tokenizer 的权重。
+         model.load_state_dict(weights, strict=False)
+ 
+     get_model_params(model, lm_config)
+@@ -158,12 +183,14 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
+ 
+ 
+ # ======== 跳过批次采样器 ========
++# STUDY: 将索引流按 batch_size 分组，并跳过前 skip_batches；末尾不满也 yield。
+ class SkipBatchSampler(Sampler):
+     def __init__(self, sampler, batch_size, skip_batches=0):
+         self.sampler = sampler
+         self.batch_size = batch_size
+         self.skip_batches = skip_batches
+ 
++    # STUDY: 按原 sampler 顺序产出索引列表，不自行随机采样；消费顺序影响恢复。
+     def __iter__(self):
+         batch = []
+         skipped = 0
+@@ -179,12 +206,14 @@ class SkipBatchSampler(Sampler):
+         if len(batch) > 0 and skipped >= self.skip_batches:
+             yield batch
+ 
++    # STUDY: 总 batch 数 ceil(N/batch) 减去跳过数量，最小0。
+     def __len__(self):
+         total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
+         return max(0, total_batches - self.skip_batches)
+ 
+ 
+ # ======== 奖励模型 ========
++# STUDY: 奖励模型包装；输入消息/答案→标量奖励，独立于 policy，具体格式取决于模型。只加载可信模型/代码。
+ class LMForRewardModel:
+     def __init__(self, model_path, device="cuda", dtype=torch.float16):
+         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+@@ -206,6 +235,7 @@ class LMForRewardModel:
+ 
+ 
+ # ======== 数学表达式安全求值 ========
++# STUDY: 受限数学表达式解析，用于教学 reward/tool；不是任意 Python eval，仍应限制输入大小与计算资源。
+ def safe_math_eval(expression):
+     """对模型生成的数学表达式求值：支持 + - * / // % **、math 白名单函数与 pi/e/tau 常量。"""
+     def pow_guard(base, exp):  # 幂运算统一走这里，拦截 9**9**9 / 10**99999 这类把进程算死的输入
+@@ -236,6 +266,7 @@ def safe_math_eval(expression):
+ 
+ 
+ # ======== 重复惩罚 ========
++# STUDY: 重复 n-gram 惩罚，用于 RL reward shaping；不是通用质量评估。
+ def rep_penalty(text, n=3, cap=0.5):
+     cjk = ("\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+            "\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f")
