@@ -1,0 +1,31 @@
+name: Agent context
+on:
+  pull_request:
+    paths:
+      - '**/AGENTS.md'
+      - '**/AGENTS.override.md'
+      - 'docs/standards/**'
+      - 'books/**'
+      - 'projects/**'
+      - 'study/project-annotations/README.md'
+      - 'scripts/test_agent_context.py'
+      - 'study/minimind/pyproject.toml'
+      - 'study/minimind/requirements-smoke.txt'
+      - 'study/minimind/tools/verify_annotations.py'
+      - 'study/minimind/study/**/*.py'
+      - 'study/minimind/upstream/**/*.py'
+      - '.github/workflows/agent-context.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/test_agent_context.py
+      - run: python3 study/minimind/tools/verify_annotations.py

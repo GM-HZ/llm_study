@@ -1,6 +1,6 @@
 # Python 类型与命名规范（强制）
 
-本文是根目录 [AGENTS.md](../../AGENTS.md) §4 的执行细则，与 [文档与注释规范](documentation-and-comments.md) 共同约束 LLM Study 自主编写与重构的 Python 代码。目标不是把 Python 改成 Rust，而是使读者在接口、变量、数学公式和数据流之间建立稳定的映射。优先可理解、可检查、可调试，而不是最少的代码字符。
+本文是根目录 [AGENTS.md](../../AGENTS.md) 的执行细则，与 [文档与注释规范](documentation-and-comments.md) 共同约束 LLM Study 自主编写与重构的 Python 代码。目标不是把 Python 改成 Rust，而是使读者在接口、变量、数学公式和数据流之间建立稳定的映射。优先可理解、可检查、可调试，而不是最少的代码字符。
 
 ## 1. 适用范围与版本
 
