@@ -1,36 +1,56 @@
 #!/usr/bin/env bash
-# 批量克隆六组中文优先教材和十组实践源码，保持上游独立 Git 仓库。
-# 输入：可选目标目录、--dry-run、--full；输出：本地源码及 commit 报告。
-# 不安装依赖，不运行训练，不覆盖已有仓库。
-# Usage: bash scripts/clone_llm_references.sh [--dry-run] [--full] [--migrate] [destination]
+# 按目标获取教材和实践源码。迁移、列计划和下载由调用者显式选择。
+# 顺序处理选中的仓库，逐项写入状态与 HEAD，可重试失败项。
 set -euo pipefail
+
+usage() {
+  printf '%s\n' \
+    'Usage: bash scripts/clone_llm_references.sh [--dry-run] [--full] (--target PATH | --all) [destination]' \
+    '       bash scripts/clone_llm_references.sh --dry-run' \
+    '       bash scripts/clone_llm_references.sh --migrate [destination]' \
+    '--target PATH selects an exact catalog path or a group, e.g. projects/01_minimind or projects/02_cs336.'
+}
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 dry_run=0
 full_history=0
 migrate=0
+all=0
+target=""
 positional=0
-for argument in "$@"; do
-  case "$argument" in
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
     --dry-run) dry_run=1 ;;
     --full) full_history=1 ;;
     --migrate) migrate=1 ;;
-    -h|--help)
-      printf '%s\n' 'Usage: bash scripts/clone_llm_references.sh [--dry-run] [--full] [--migrate] [destination]' \
-        'Default destination: repository root. --migrate moves legacy project directories without overwriting.'
-      exit 0 ;;
-    -*) printf 'Unknown option: %s\n' "$argument" >&2; exit 2 ;;
+    --all) all=1 ;;
+    --target)
+      if [[ -n "$target" || "${2:-}" != books/* && "${2:-}" != projects/* ]]; then
+        printf 'Specify one --target with a catalog path under books/ or projects/.\n' >&2
+        exit 2
+      fi
+      target="${2%/}"
+      shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
     *) if [[ "$positional" -ne 0 ]]; then printf 'Only one destination is allowed.\n' >&2; exit 2; fi
-       root="$argument"; positional=1 ;;
+       root="$1"; positional=1 ;;
   esac
+  shift
 done
 
-if [[ "$dry_run" -eq 0 ]]; then
-  command -v git >/dev/null || { printf 'git is required.\n' >&2; exit 1; }
-  mkdir -p "$root"
-  root="$(cd "$root" && pwd -P)"
-  # 新版 books/ 和 projects/ 已包含受 Git 管理的 README。
-  # 先检查旧版各项目目录是否与新位置冲突，再显式迁移；保留本地修改。
+if [[ "$all" -eq 1 && -n "$target" ]] || \
+   [[ "$migrate" -eq 1 && ( "$all" -eq 1 || -n "$target" || "$dry_run" -eq 1 || "$full_history" -eq 1 ) ]]; then
+  usage >&2
+  exit 2
+fi
+if [[ "$migrate" -eq 0 && "$all" -eq 0 && "$dry_run" -eq 0 && -z "$target" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ "$migrate" -eq 1 ]]; then
+  # 先检查所有旧目录是否存在迁移冲突，再移动并保留本地修改。
   shopt -s nullglob dotglob
   for category in books projects; do
     legacy="$root/references/$category"
@@ -41,25 +61,39 @@ if [[ "$dry_run" -eq 0 ]]; then
     fi
     for source in "$legacy"/*; do
       destination="$root/$category/${source##*/}"
-      if [[ "$migrate" -ne 1 || ! -d "$source" || -L "$source" || -e "$destination" || -L "$destination" ]]; then
-        printf 'Legacy path: %s; move manually or use --migrate with no target conflict.\n' "$source" >&2
+      if [[ ! -d "$source" || -L "$source" || -e "$destination" || -L "$destination" ]]; then
+        printf 'Legacy path: %s; migration conflict; left untouched.\n' "$source" >&2
         exit 1
       fi
     done
   done
-  if [[ "$migrate" -eq 1 ]]; then
-    for category in books projects; do
-      for source in "$root/references/$category"/*; do
-        mkdir -p "$root/$category"
-        mv "$source" "$root/$category/${source##*/}"
-      done
+  for category in books projects; do
+    for source in "$root/references/$category"/*; do
+      mkdir -p "$root/$category"
+      mv "$source" "$root/$category/${source##*/}"
     done
-  fi
-  shopt -u nullglob dotglob
-  report="$(mktemp "$root/.clone-report.XXXXXX")"
-  trap 'rm -f "$report"' EXIT
-  printf 'status\tpath\tremote\tcommit\n' > "$report"
+  done
+  exit 0
 fi
+
+# 报告在首个匹配项开始前创建，每处理完一项就写入一行。退出时发布，
+# 因此 Ctrl-C 也能保留已完成项。临时路径同时显示在终端，便于运行中查看。
+report=""
+start_report() {
+  command -v git >/dev/null || { printf 'git is required.\n' >&2; exit 1; }
+  mkdir -p "$root"
+  root="$(cd -- "$root" && pwd -P)"
+  if [[ -L "$root/clone_report.tsv" || -d "$root/clone_report.tsv" ]]; then
+    printf 'Report path is a symlink or directory: %s/clone_report.tsv\n' "$root" >&2
+    exit 1
+  fi
+  report="$(mktemp "$root/.clone-report.XXXXXX")"
+  trap 'mv -f "$report" "$root/clone_report.tsv" || { printf "Report retained at %s\n" "$report" >&2; exit 1; }' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  printf 'status\tpath\tremote\tcommit\n' > "$report"
+  printf 'Writing report to %s\n' "$report"
+}
 
 # Large LFS files can be fetched explicitly later, in the relevant repo.
 export GIT_LFS_SKIP_SMUDGE=1
@@ -72,8 +106,11 @@ planned=0
 # 已存在的匹配仓库保持原样，错误记录到报告并继续后续仓库。
 clone_repository() {
   local relative_path="$1" repository="$2" needs_submodules="${3:-no}"
-  local destination="$root/$relative_path" remote="https://github.com/$repository.git"
-  local status="cloned" commit="" origin=""
+  local remote="https://github.com/$repository.git"
+  if [[ -n "$target" && "$relative_path" != "$target" && "$relative_path" != "$target/"* ]]; then
+    return 0
+  fi
+  local status="cloned" commit="" origin="" submodules=""
   local -a clone_arguments
   clone_arguments=(clone)
   if [[ "$full_history" -eq 0 ]]; then clone_arguments+=(--depth 1); fi
@@ -83,10 +120,12 @@ clone_repository() {
     return 0
   fi
 
+  if [[ -z "$report" ]]; then start_report; fi
+  local destination="$root/$relative_path"
   printf '\n[%02d] %s\n' "$planned" "$relative_path"
   if [[ -e "$destination" || -L "$destination" ]]; then
     # Existing worktrees are never overwritten, reset, or pulled automatically.
-    if [[ -e "$destination/.git" ]] && origin="$(git -C "$destination" remote get-url origin 2>/dev/null)" && \
+    if [[ -e "$destination/.git" ]] && origin="$(git -C "$destination" config --local --get remote.origin.url 2>/dev/null)" && \
        [[ "${origin%.git}" == "${remote%.git}" || "${origin%.git}" == "git@github.com:$repository" || "${origin%.git}" == "ssh://git@github.com/$repository" ]]; then
       status="existing"
     else
@@ -94,25 +133,31 @@ clone_repository() {
       status="conflict"
     fi
   else
-    mkdir -p "$(dirname "$destination")"
-    if ! git "${clone_arguments[@]}" "$remote" "$destination"; then
+    if ! mkdir -p "$(dirname "$destination")"; then
+      status="directory_failed"
+    elif ! git "${clone_arguments[@]}" "$remote" "$destination"; then
       status="clone_failed"
     fi
   fi
 
   if [[ "$status" == "cloned" || "$status" == "existing" ]]; then
-    if [[ "$needs_submodules" == "yes" && "$status" == "cloned" ]]; then
-      # EasyRL has an additional repository containing its practical exercises.
-      if ! git -C "$destination" submodule update --init --recursive; then
+    commit="$(git -C "$destination" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -z "$commit" ]]; then
+      status="invalid_head"
+    elif [[ "$needs_submodules" == "yes" ]]; then
+      # 状态以 "-" 开头表示尚未初始化。全部已初始化时跳过更新。
+      if ! submodules="$(git -C "$destination" submodule status --recursive)"; then
         status="submodule_failed"
+      elif [[ "$submodules" == -* || "$submodules" == *$'\n-'* ]]; then
+        if ! git -C "$destination" submodule update --init --recursive --checkout; then
+          status="submodule_failed"
+        fi
       fi
     fi
-    commit="$(git -C "$destination" rev-parse HEAD 2>/dev/null || true)"
-    if [[ -z "$commit" ]]; then status="invalid_head"; fi
   fi
   case "$status" in
     cloned|existing) success=$((success+1)); printf '  OK (%s): %s\n' "$status" "$commit" ;;
-    *) failed=$((failed+1)); printf '  FAILED (%s)\n' "$status" >&2 ;;
+    *) failed=$((failed+1)); printf '  FAILED (%s). Retry target: %s\n' "$status" "$relative_path" >&2 ;;
   esac
   printf '%s\t%s\t%s\t%s\n' "$status" "$relative_path" "$remote" "$commit" >> "$report"
 }
@@ -148,12 +193,14 @@ clone_repository projects/08_llm_c karpathy/llm.c
 clone_repository projects/09_open_r1 huggingface/open-r1
 clone_repository projects/10_verl verl-project/verl
 
+if [[ "$planned" -eq 0 ]]; then
+  printf 'Unknown target: %s. Use --dry-run to list the catalog.\n' "$target" >&2
+  exit 2
+fi
 if [[ "$dry_run" -eq 1 ]]; then
-  printf '\nPlanned: %d repositories (plus EasyRL submodule).\n' "$planned"
+  printf '\nPlanned: %d repositories.\n' "$planned"
   exit 0
 fi
-mv -f "$report" "$root/clone_report.tsv"
-trap - EXIT
 printf '\nRepositories: %d total, %d cloned/existing, %d failed.\nReport: %s/clone_report.tsv\n' "$planned" "$success" "$failed" "$root"
 printf '%s\n' 'No training dependencies, datasets, or model weights were automatically installed.'
 if [[ "$failed" -ne 0 ]]; then exit 1; fi

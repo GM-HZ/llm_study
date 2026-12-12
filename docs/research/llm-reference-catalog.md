@@ -2,21 +2,23 @@
 
 六组中文优先教材、十组实践项目，共 27 个独立 Git 仓库（另有 EasyRL 子模块）。目标是实际运行、修改和验证源码，而不只是阅读文档。这里是本地第三方源码区，不替代study/ 下的 MiniMind 教学实现和 nano-vLLM 教程，也不将第三方代码合并进主仓库。
 
-## 一键获取
+## 按项目获取
 
 在 llm_study 仓库根目录执行（需要 Bash、Git 和 GitHub 网络连接；macOS/Linux）：
 
 ```bash
 bash scripts/clone_llm_references.sh --dry-run
-bash scripts/clone_llm_references.sh
+bash scripts/clone_llm_references.sh --target projects/01_minimind
 ```
 
-默认克隆到仓库根目录的 books/ 和 projects/，前台顺序执行，不安装 Python 依赖、不启动训练、不主动下载模型权重或训练数据。默认浅克隆并跳过 Git LFS 大文件的自动下载。普通 Git 文件及 EasyRL 子模块仍会下载；实际体积取决于上游仓库。运行后查看 clone_report.tsv，记录每个仓库的状态、来源和实际 HEAD commit。若任意仓库失败，脚本完成剩余任务后返回非零退出码。
+默认克隆到仓库根目录的 books/ 和 projects/，前台顺序执行，不安装 Python 依赖、不启动训练、不主动下载模型权重或训练数据。默认浅克隆并跳过 Git LFS 大文件的自动下载。普通 Git 文件及 EasyRL 子模块仍会下载；实际体积取决于上游仓库。运行时每完成一项就写入一条记录。进程退出或按 Ctrl-C 后，通过目标目录下的 `clone_report.tsv` 查看本次已处理项的状态、来源和实际 HEAD commit。若任意仓库失败，脚本完成剩余任务后返回非零退出码。
 
-- `--dry-run`：仅打印计划，不创建克隆目录，不访问网络。
+- `--target PATH`：使用清单中的相对路径选一个仓库或一组，例如 `projects/02_cs336/assignment1_basics` 或 `projects/02_cs336`。失败时可把终端或报告里的路径传给 `--target` 单独重试。
+- `--all`：显式下载全部 27 个仓库。不带选项时显示用法。
+- `--dry-run`：列出全部仓库，或与 `--target` 合用查看选中仓库，不创建克隆目录，不访问网络。
 - `--full`：为新克隆保留完整 Git 历史；不会把已存在的浅克隆转为完整历史。
 - 可选位置参数：指定其他克隆目录（不受根目录的 .gitignore 保护时请自行防止误提交）。
-- 重复运行不会 pull/reset 或覆盖已有目录；正常的现有克隆会跳过。若 EasyRL 子模块首次下载失败，可在确认本地改动后手动运行 `git -C books/05_easy_rl submodule update --init --recursive`。
+- 重复运行不会 pull/reset 或覆盖已有目录；正常的现有克隆会跳过。若 EasyRL 子模块下载失败，再运行 `bash scripts/clone_llm_references.sh --target books/05_easy_rl` 可以重试子模块。
 - 默认获取运行时的上游默认分支，而非固定版本；开始正式实验时记录报告中的 commit，并遵循上游许可证及依赖要求。不要直接运行未经审查的外部脚本。
 
 ## 从旧版迁移
@@ -27,7 +29,7 @@ bash scripts/clone_llm_references.sh
 bash scripts/clone_llm_references.sh --migrate
 ```
 
-先检查 references/books/ 和 references/projects/ 中的各项目子目录是否与新位置冲突，再移动到对应新目录（保留 Git 元数据、本地修改与实验文件）。新目录的受管 README 保留；同名项目冲突、符号链接或非目录文件会在移动前停止并提示人工处理，绝不覆盖。随后克隆缺少的仓库。旧版空目录和旧报告可自行清理。当前仓库不跟踪实际克隆目录。已存在的 study 模块虚拟环境可能包含旧绝对路径，迁移后建议重新创建环境；旧位置的本地未提交文件及运行产物请先备份。Git 不会自动移动未跟踪文件。
+先检查 references/books/ 和 references/projects/ 中的各项目子目录是否与新位置冲突，再移动到对应新目录（保留 Git 元数据、本地修改与实验文件）。新目录的受管 README 保留；同名项目冲突、符号链接或非目录文件会在移动前停止并提示人工处理，绝不覆盖。迁移完成后退出。旧版空目录和旧报告可自行清理。当前仓库不跟踪实际克隆目录。已存在的 study 模块虚拟环境可能包含旧绝对路径，迁移后建议重新创建环境；旧位置的本地未提交文件及运行产物请先备份。Git 不会自动移动未跟踪文件。
 
 ## 书籍与实验教材（6 组）
 

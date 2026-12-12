@@ -37,7 +37,7 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 [六组中文优先教材 + 十组实践项目](./docs/research/llm-reference-catalog.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
 
 ```bash
-bash scripts/clone_llm_references.sh
+bash scripts/clone_llm_references.sh --target projects/01_minimind
 ```
 
 ## 中文源码注释
