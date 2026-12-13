@@ -24,7 +24,8 @@ class AgentContextTests(unittest.TestCase):
             ["git", "ls-files", "-z", "*AGENTS.md", "*AGENTS.override.md"], cwd=ROOT
         )
         instructions: list[Path] = [
-            ROOT / path.decode() for path in paths.split(b"\0")
+            ROOT / path.decode()
+            for path in paths.split(b"\0")
             if path and not path.startswith((b"books/", b"projects/"))
         ]
         self.assertIn(ROOT / "AGENTS.md", instructions)
@@ -57,10 +58,15 @@ class AgentContextTests(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path):
                 self.assertIn(f"{path}/STUDY.md", files)
-                self.assertTrue(any(
-                    name.startswith(f"{path}/") and name.endswith((".py", ".ipynb", ".c", ".tex", ".mdx", ".ts"))
-                    for name in files
-                ))
+                self.assertTrue(
+                    any(
+                        name.startswith(f"{path}/")
+                        and name.endswith(
+                            (".py", ".ipynb", ".c", ".tex", ".mdx", ".ts")
+                        )
+                        for name in files
+                    )
+                )
 
     def test_smoke_dependencies(self) -> None:
         """两个安装入口应列出相同的依赖和版本范围，忽略次序与独立注释。"""

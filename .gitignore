@@ -26,11 +26,21 @@ Thumbs.db
 *.safetensors
 *.gguf
 
-# 独立第三方源码、本地报告、旧版克隆目录
-/books/*
-/projects/*
-!/books/README.md
-!/projects/README.md
+# 学习源码随 main 维护，排除上游数据缓存、安装包和大文件
+/books/05_easy_rl/papers/**/*.pdf
+/books/04_rlhf_book/zh/*.deb
+/projects/02_cs336/assignment5_alignment/data/
+/projects/05_olmo/olmo/olmo_data/hf_datasets/
+/projects/05_olmo/olmo/olmo_data/oe_eval_tasks/
+/projects/05_olmo/olmo/**/alpaca_data_cleaned.json
+/projects/04_smollm/vision/m4/sourcing/data_collection/outputs/*
+!/projects/04_smollm/vision/m4/sourcing/data_collection/outputs/README.md
+.env
+.env.*
+!.env.example
+*.pt
+*.pth
+*.ckpt
 /clone_report.tsv
 /.clone-report.*
 /references/
