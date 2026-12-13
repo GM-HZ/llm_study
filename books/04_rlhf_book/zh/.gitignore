@@ -1,0 +1,22 @@
+# Build files
+build/**/*.png
+build/docx/
+build/epub/
+build/pdf/
+build/html/
+build/latex/
+build/latex.zip
+
+# Misc
+*.log
+.DS_Store
+**/.DS_Store
+.vscode/
+__pycache__/
+*.pyc
+
+# Local document previews and delivery copies
+tmp/pdfs/
+output/pdf/
+
+.venv/

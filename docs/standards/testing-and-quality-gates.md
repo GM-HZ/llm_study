@@ -65,6 +65,6 @@ Agent 提交前核对：适用 AGENTS/规范已遵循；基线保护；类型、
 
 ## 6. Agent 入口与 MiniMind 静态检查
 
-从根目录运行，需 Git 和 Python 3.11+。改规则入口、独立克隆边界、smoke 依赖或镜像文件清单时用 `python scripts/test_agent_context.py`。它检查主仓库 AGENTS 文件里的行内相对路径、独立仓库是否被误纳入、两种安装入口的依赖声明和镜像 Python 文件集合。链接只检查目标存在，锚点和内容仍需审阅。
+从根目录运行，需 Git 和 Python 3.11+。改规则入口、独立克隆边界、smoke 依赖或镜像文件清单时用 `python scripts/test_agent_context.py`。它检查主仓库 AGENTS 文件里的行内相对路径、学习目录是否缺少入口或混入子模块、两种安装入口的依赖声明和镜像 Python 文件集合。链接只检查目标存在，锚点和内容仍需审阅。
 
 改 MiniMind 镜像时用 `python study/minimind/tools/verify_annotations.py` 对照原文和 AST。两项检查均无需 torch。[PR 工作流](../../.github/workflows/agent-context.yml) 只针对所列路径运行这两条命令，不覆盖教学语义、全仓类型或设备行为。

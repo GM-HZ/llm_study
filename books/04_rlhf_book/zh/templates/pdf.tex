@@ -1,0 +1,155 @@
+\documentclass[UTF8,a4paper,11pt,openany,oneside,fontset=fandol]{ctexbook}
+\usepackage[left=24mm,right=24mm,top=25mm,bottom=25mm,headheight=15pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{fontspec}
+\setmainfont{texgyrepagella}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setsansfont{texgyreheros}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setmonofont{lmmono10-regular.otf}[Scale=0.88]
+\usepackage{xcolor}
+\definecolor{ink}{HTML}{16324F}
+\definecolor{accent}{HTML}{227C9D}
+\definecolor{muted}{HTML}{64748B}
+\definecolor{codebg}{HTML}{F3F5F7}
+\usepackage{graphicx}
+\usepackage{tikz}
+% Applied at shipout so every compiled page, including the cover, is branded.
+\newif\ifbookcover
+\bookcovertrue
+\AddToHook{shipout/foreground}{%
+  \begin{tikzpicture}[remember picture,overlay]
+    \ifbookcover\def\watermarkcolor{white}\def\watermarkopacity{0.12}%
+    \else\def\watermarkcolor{black}\def\watermarkopacity{0.08}\fi
+    \node[rotate=35,text=\watermarkcolor,text opacity=\watermarkopacity,
+      font=\sffamily\bfseries\fontsize{76}{76}\selectfont]
+      at (current page.center) {jweihe};
+  \end{tikzpicture}}
+\makeatletter
+\newsavebox\pandoc@box
+\newcommand*\pandocbounded[1]{%
+  \sbox\pandoc@box{#1}%
+  \Gscale@div\@tempa{.56\textheight}{\dimexpr\ht\pandoc@box+\dp\pandoc@box\relax}%
+  \Gscale@div\@tempb{\linewidth}{\wd\pandoc@box}%
+  \ifdim\@tempb\p@<\@tempa\p@\let\@tempa\@tempb\fi
+  \ifdim\@tempa\p@<\p@\scalebox{\@tempa}{\usebox\pandoc@box}%
+  \else\usebox{\pandoc@box}\fi}
+\makeatother
+\usepackage{longtable,booktabs,array,multirow,calc}
+\newcounter{none}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,labelsep=quad,skip=8pt}
+\usepackage{float}
+\floatplacement{figure}{htbp}
+\usepackage{enumitem}
+\setlist{itemsep=3pt,parsep=2pt,topsep=6pt}
+\providecommand{\tightlist}{\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}}
+\usepackage{fvextra}
+\usepackage{framed}
+$if(highlighting-macros)$
+$highlighting-macros$
+\RecustomVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines,breakanywhere,fontsize=\footnotesize}
+\renewenvironment{Shaded}{\def\FrameCommand{\colorbox{codebg}}\MakeFramed{\advance\hsize-2\fboxsep\FrameRestore}}{\endMakeFramed}
+$endif$
+\fvset{breaklines,breakanywhere,fontsize=\footnotesize}
+\DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere,fontsize=\footnotesize}
+\usepackage{xurl}
+\usepackage{hyperref}
+\hypersetup{unicode=true,colorlinks=true,linkcolor=ink,urlcolor=accent,citecolor=accent,bookmarksnumbered=true,pdftitle={$title$},pdfauthor={Nathan Lambert; Junwei He}}
+\urlstyle{same}
+\usepackage{bookmark}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{muted}RLHF 中文手册}
+\fancyhead[R]{\small\color{muted}\nouppercase{\rightmark}}
+\fancyfoot[C]{\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\renewcommand{\sectionmark}[1]{}
+\renewcommand{\chaptermark}[1]{\markboth{第\thechapter 章\quad #1}{第\thechapter 章}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\color{muted}\thepage}\renewcommand{\headrulewidth}{0pt}}
+\ctexset{chapter={format=\huge\bfseries\sffamily\color{ink},beforeskip=12pt,afterskip=26pt},section={format=\Large\bfseries\sffamily\color{ink},beforeskip=20pt,afterskip=10pt},subsection={format=\large\bfseries\sffamily\color{ink},beforeskip=14pt,afterskip=7pt}}
+\setcounter{secnumdepth}{2}
+\setcounter{tocdepth}{1}
+\linespread{1.22}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{4pt plus 1pt}
+\setlength{\emergencystretch}{3em}
+\raggedbottom
+\widowpenalty=10000
+\clubpenalty=10000
+\allowdisplaybreaks[2]
+\NewDocumentCommand\citeproctext{}{}
+\NewDocumentCommand\citeproc{mm}{\begingroup\def\citeproctext{#2}\cite{#1}\endgroup}
+\makeatletter
+\let\@cite@ofmt\@firstofone
+\def\@biblabel#1{}
+\def\@cite#1#2{{#1\if@tempswa , #2\fi}}
+\makeatother
+\newlength{\cslhangindent}
+\setlength{\cslhangindent}{1.5em}
+\newlength{\csllabelwidth}
+\setlength{\csllabelwidth}{3em}
+\newenvironment{CSLReferences}[2]{\markboth{参考文献}{参考文献}\small\begin{list}{}{\setlength{\itemindent}{0pt}\setlength{\leftmargin}{0pt}\setlength{\parsep}{0pt}\setlength{\itemsep}{6pt}}}{\end{list}}
+\newcommand{\CSLBlock}[1]{\hfill\break\parbox[t]{\linewidth}{\strut\ignorespaces#1\strut}}
+\newcommand{\CSLLeftMargin}[1]{\parbox[t]{\csllabelwidth}{\strut#1\strut}}
+\newcommand{\CSLRightInline}[1]{\parbox[t]{\dimexpr\linewidth-\csllabelwidth\relax}{\strut#1\strut}}
+\newcommand{\CSLIndent}[1]{\hspace{\cslhangindent}#1}
+\begin{document}
+\frontmatter
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+\pagecolor{ink}\color{white}
+\hypersetup{urlcolor=white}
+\thispagestyle{empty}
+\vspace*{12mm}
+{\sffamily\large\color{cyan!35!white}REINFORCEMENT LEARNING FROM HUMAN FEEDBACK\par}
+\vspace{24mm}
+{\sffamily\fontsize{46}{56}\selectfont\bfseries\color{white}RLHF\par 中文手册\par}
+\vspace{12mm}
+{\Large\color{white}$title$\par}
+\vspace{4mm}
+{\large 面向语言模型后训练的系统入门\par}
+\vspace{12mm}
+{\color{cyan!35!white}\rule{42mm}{2pt}\par}
+\vspace{12mm}
+{\sffamily\large 偏好数据\quad /\quad 奖励建模\quad /\quad 策略优化\par}
+\vspace{4mm}
+{\sffamily\normalsize SFT · PPO · GRPO · DPO · RLAIF\par}
+\vfill
+{\large Nathan Lambert 著\par}
+{\normalsize Junwei He 译\par}
+\vspace{8mm}
+{\small\color{white!75!ink}中文版内容勘误与排版修订 · 2026 年 9 月\par}
+{\small\color{white!75!ink}原中文版标注日期：2025 年 4 月 16 日\par}
+\vspace{6mm}
+\url{https://github.com/jweihe/RLHF-book-Chinese}
+\end{titlepage}
+\bookcoverfalse
+\pagecolor{white}\color{black}
+\hypersetup{urlcolor=accent}
+\hypersetup{pageanchor=true}
+\chapter*{阅读说明}
+\addcontentsline{toc}{chapter}{阅读说明}
+本书介绍语言模型后训练中的人类反馈强化学习，涵盖偏好数据、奖励建模、指令微调、策略梯度、直接偏好优化、推理与评测。建议先阅读第 3--4 章建立符号和流程框架，再结合第 7--12 章学习核心方法。
+
+\medskip
+\noindent\textbf{版本与修订范围}\par
+本版基于仓库现有 19 章中文译稿，修订了已确认的概念、公式、代码与翻译问题，并重新设计 PDF 排版。它不是英文出版版或英文网站最新版的完整同步译本；文中的“目前”、模型表现和行业观察，除明确标注外均沿用原稿约 2025 年 4 月的语境。第一人称叙述属于原作者。
+
+本轮重点核对数学定义、奖励模型、KL 散度、PPO、GRPO、GAE、DPO 与采样示例。修订记录与依据见仓库 \href{https://github.com/jweihe/RLHF-book-Chinese/blob/main/docs/ERRATA.md}{docs/ERRATA.md}。本轮勘误不等同于逐句同行评审；欢迎继续提供可复现的错误报告。
+
+\medskip
+\noindent\textbf{代码与公式}\par
+示例以解释算法为目的。模型加载、数据处理、掩码、采样布局、终止条件等必须与实际训练框架一致。涉及概率的对数默认取自然对数。图、表、公式与参考文献可通过文内链接跳转。
+
+\medskip
+\noindent\textbf{参与项目}\par
+欢迎 Fork、提交 Issue 或 Pull Request。报告内容问题时，请附章节、原文片段、修改建议和论文或官方文档依据。
+
+\medskip
+\noindent\textbf{许可}\par
+文字内容遵循 CC BY-NC-SA 4.0；代码遵循仓库 LICENSE-Code.md。原作与第三方图表的署名、许可说明按仓库相关文件保留。
+\clearpage
+\tableofcontents
+\mainmatter
+$body$
+\end{document}

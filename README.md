@@ -24,13 +24,18 @@ CPU、MPS、CUDA、ROCm 按项目实际需要适配，不是全部模块的兼�
 
 | 目录 | 职责 |
 |---|---|
-| books/ | 中文优先书籍及配套实验源码，本地克隆 |
-| projects/ | 独立第三方实践仓库，本地克隆 |
+| books/ | 中文优先书籍及配套实验源码，随 main 提供 |
+| projects/ | 独立第三方实践仓库，随 main 提供 |
 | study/ | 自主学习工程、注释镜像、课程、测试，纳入 Git |
 | scripts/ | 源码获取等必要辅助命令 |
 | docs/ | 全局规范、调研与学习资料 |
 
-原 MiniMind 与 nano-vLLM 已迁至 study/，保留内部结构。第三方源码独立于自主研究版本。旧版已克隆的源码可通过 `bash scripts/clone_llm_references.sh --migrate` 迁移；新旧项目目录冲突时不会覆盖。迁移前请备份未提交的学习改动、本地虚拟环境和运行产物。
+**首次使用**　克隆 main 即可浏览[书籍与 Notebook](books/README.md)、[实践项目](projects/README.md)和 [MiniMind 24 章课程](study/minimind/README.md)。进入各目录的 STUDY.md 阅读中文指南。已有旧版独立克隆的机器请先保留原目录，在新路径克隆，避免与旧工作区冲突。
+
+```bash
+git clone --depth 1 --branch main https://github.com/GM-HZ/llm_study.git
+cd llm_study
+```
 
 ## 根目录环境与 JupyterLab
 
@@ -58,38 +63,11 @@ projects/01_minimind/.venv/bin/python -m ipykernel install \
 
 注册后，在 Notebook 的 Kernel 菜单选择对应内核。若项目虚拟环境被移动或重建到其他路径，需要重新注册。
 
-## 开源参考源码（本地克隆）
-
-[六组中文优先教材 + 十组实践项目](./docs/research/llm-reference-catalog.md)，共 27 个 Git 仓库。获取真实源码、按项目独立运行和验证，避免将第三方仓库及大体积产物提交到本仓库。
-
-```bash
-bash scripts/clone_llm_references.sh --target projects/01_minimind
-```
-
 ## 中文源码注释
 
-各独立仓库的 `codex/study-annotations` 分支以 `STUDY.md` 为阅读入口，源码中的 `# STUDY:` 注释沿实际调用链解释关键计算。补丁和固定上游版本随主仓库保存。
+[MiniMind](projects/01_minimind/STUDY.md) · [nanochat](projects/03_nanochat/STUDY.md) · [SmolLM 文本](projects/04_smollm/STUDY.md) · [全部书籍](books/README.md) · [全部项目](projects/README.md)
 
-| 项目 | 本地学习入口 | 可恢复补丁 |
-|---|---|---|
-| MiniMind | [源码地图与阅读顺序](./study/project-annotations/minimind.md) | [minimind.patch](./study/project-annotations/minimind.patch) |
-| nanochat | [源码地图与阅读顺序](./study/project-annotations/nanochat.md) | [nanochat.patch](./study/project-annotations/nanochat.patch) |
-| SmolLM 文本 | [源码地图与阅读顺序](./study/project-annotations/smollm-text.md) | [smollm-text.patch](./study/project-annotations/smollm-text.patch) |
-
-其他书籍和项目的固定版本、学习范围与补丁见[完整索引](./study/project-annotations/README.md#其他项目与书籍)。本地已有学习分支时可直接切换，例如 `git -C projects/01_minimind switch codex/study-annotations`。重克隆后，按[恢复说明](./study/project-annotations/README.md#重克隆后恢复)应用对应补丁。以 MiniMind 为例，在主仓库根目录执行以下命令。
-
-```bash
-(
-set -e
-repo=projects/01_minimind
-base=96de8920ad12d888fb5c1c8ab4a42065f4c2ed98
-git -C "$repo" cat-file -e "$base^{commit}" || git -C "$repo" fetch --depth 1 origin "$base"
-git -C "$repo" switch -c codex/study-annotations "$base"
-git -C "$repo" -c core.whitespace=cr-at-eol apply --index --whitespace=error "$PWD/study/project-annotations/minimind.patch"
-git -C "$repo" commit -m "docs: restore Chinese study annotations"
-.venv/bin/python study/project-annotations/verify_annotations.py "$repo" "$base"
-)
-```
+源码已包含中文学习注释，无需切换分支或应用补丁。各项目依赖、权重和外部数据按上游说明准备。固定版本、未打包资源和原始补丁见[来源索引](study/project-annotations/README.md)。
 
 ## 研究报告
 

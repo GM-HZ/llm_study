@@ -24,7 +24,8 @@ class AgentContextTests(unittest.TestCase):
             ["git", "ls-files", "-z", "*AGENTS.md", "*AGENTS.override.md"], cwd=ROOT
         )
         instructions: list[Path] = [
-            ROOT / path.decode() for path in paths.split(b"\0") if path
+            ROOT / path.decode() for path in paths.split(b"\0")
+            if path and not path.startswith((b"books/", b"projects/"))
         ]
         self.assertIn(ROOT / "AGENTS.md", instructions)
         for document in instructions:
@@ -36,19 +37,30 @@ class AgentContextTests(unittest.TestCase):
                     with self.subTest(document=document, target=target):
                         self.assertTrue((document.parent / target).exists())
 
-    def test_external_clones(self) -> None:
-        """按学习索引中的克隆路径排查误加入主仓库的源码或 Git 子模块。"""
+    def test_study_sources(self) -> None:
+        """确保一次普通克隆可获得每个索引入口，目录下不能只留下子模块指针。"""
         index: Path = ROOT / "study/project-annotations/README.md"
-        clones: list[str] = re.findall(
+        paths: list[str] = re.findall(
             r"^\| `((?:books|projects)/[^`]+)` \|",
             index.read_text(encoding="utf-8"),
             re.M,
         )
-        self.assertTrue(clones)
-        tracked: bytes = subprocess.check_output(
-            ["git", "ls-files", "--", *clones], cwd=ROOT
+        self.assertEqual(len(set(paths)), 27)
+        entries: bytes = subprocess.check_output(
+            ["git", "ls-files", "--stage", "-z", "--", "books", "projects"], cwd=ROOT
         )
-        self.assertEqual(tracked, b"")
+        files: set[str] = set()
+        for entry in entries.split(b"\0"):
+            if entry:
+                self.assertFalse(entry.startswith(b"160000 "), entry)
+                files.add(entry.split(b"\t", 1)[1].decode())
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIn(f"{path}/STUDY.md", files)
+                self.assertTrue(any(
+                    name.startswith(f"{path}/") and name.endswith((".py", ".ipynb", ".c", ".tex", ".mdx", ".ts"))
+                    for name in files
+                ))
 
     def test_smoke_dependencies(self) -> None:
         """两个安装入口应列出相同的依赖和版本范围，忽略次序与独立注释。"""

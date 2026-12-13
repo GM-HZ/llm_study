@@ -1,6 +1,8 @@
-# 第三方项目和书籍中文注释分支
+# 第三方学习源码与固定版本
 
-`projects/` 和 `books/` 下的仓库是独立克隆。本目录保存学习分支相对固定上游的文本补丁，以及源码一致性检查。每份补丁包含 `STUDY.md` 学习入口。源码、Notebook 或教材里的注释标记为 `STUDY:`。CS336 五个作业补丁遵循上游要求，仅增加学习指南。上游文件的许可保留在各自仓库。
+2026-12-13 起，[书籍](../../books/README.md)与[项目](../../projects/README.md)直接随 main 提供。每个目录保留上游出处和已有许可，新增中文 STUDY.md 和部分核心源码注释。CS336 作业只加学习指南。下表的学习 commit 是原独立克隆中的标识。补丁供对照和单独复现，主仓库中无需再应用。
+
+主仓库保留源码与教材。未打包 EasyRL 附带的论文 PDF、RLHF 译本的 Pandoc 安装包、CS336 作业 5 的数据及两份模型权重、OLMo 的评测数据缓存和 AutoGPTQ 示例语料、SmolLM 视觉采集输出。依赖这些资源的测试或训练需从表中对应上游版本另行准备。两个原 Git 子模块已展开为普通文件，分别是 [reasoning-from-scratch](https://github.com/rasbt/reasoning-from-scratch/tree/b8646024377b0a35b44eddd2ec506c1a63f1b791) 和 [verl-recipe](https://github.com/verl-project/verl-recipe/tree/e7f889574b8301cc0f0fc1d57c6d67f31ffeb689)。
 
 | 本地目录 | 固定上游 commit | 本地学习 commit | 可恢复补丁 |
 |---|---|---|---|
@@ -12,7 +14,7 @@
 
 ## 其他项目与书籍
 
-恢复分支后从本地 `STUDY.md` 开始，可找到本轮核心注释文件、调用链与练习。书籍里的 Notebook 可以用根目录 JupyterLab 阅读。
+从各目录的 `STUDY.md` 开始，可找到本轮核心注释文件、调用链与练习。书籍里的 Notebook 可以用根目录 JupyterLab 阅读。
 
 | 本地目录 | 固定上游 commit | 学习 commit | 补丁 |
 |---|---|---|---|
@@ -43,12 +45,13 @@
 
 ## 重克隆后恢复
 
-确保独立仓库的工作区干净。从主仓库根目录运行以下命令。示例是 MiniMind，其他项目或书籍替换表中的目录、基线和补丁文件名。已有 `codex/study-annotations` 时可以直接切换过去，跳过应用补丁。
+仅适用于在主仓库外另行克隆的上游仓库。将下方 repo 改为独立克隆路径，不要对 main 内的源码目录执行。确保独立仓库的工作区干净。从主仓库根目录运行以下命令。示例是 MiniMind，其他项目或书籍替换表中的目录、基线和补丁文件名。已有 `codex/study-annotations` 时可以直接切换过去，跳过应用补丁。
 
 ```bash
 (
 set -e
-repo=projects/01_minimind
+repo=../upstreams/projects/01_minimind
+test -e "$repo/.git"
 base=96de8920ad12d888fb5c1c8ab4a42065f4c2ed98
 patch_file="$PWD/study/project-annotations/minimind.patch"
 
